@@ -1,0 +1,151 @@
+-- Stage4DoorsClient (Location: StarterGui.Stage4.Stage4DoorsClient)
+-- Per-player door animation & sound so doors stay isolated in multiplayer
+
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local TweenService = game:GetService("TweenService")
+
+local remote = ReplicatedStorage:WaitForChild("AhmanetAdventureEvent", 15)
+if not remote then
+	warn("[Stage4] Stage4DoorsClient missing AhmanetAdventureEvent")
+	return
+end
+
+local stage4Folder = workspace:WaitForChild("Stage4", 15)
+if not stage4Folder then
+	warn("[Stage4] Stage4DoorsClient missing Workspace.Stage4")
+	return
+end
+
+local DOOR_TWEEN_DURATION = 2.0
+local DEFAULT_SLIDE_Y = 14
+local DOOR_SOUND_ID = "rbxassetid://9114224721"
+
+local doorCache = {}
+
+local function cacheDoor(doorIndex)
+	if doorCache[doorIndex] then return doorCache[doorIndex] end
+
+	local doorFolder = stage4Folder:FindFirstChild("Stage4_Door")
+	local ssFolder = stage4Folder:FindFirstChild("ss_door")
+	local doorModel = doorFolder and doorFolder:FindFirstChild("Door" .. doorIndex)
+	local ssObj = ssFolder and ssFolder:FindFirstChild("ss_" .. doorIndex)
+
+	local parts = {}
+	local slideHeight = DEFAULT_SLIDE_Y
+
+	if doorModel then
+		if doorModel:IsA("Model") then
+			local ok, _, size = pcall(function() return doorModel:GetBoundingBox() end)
+			if ok and size and size.Y > 1 then
+				slideHeight = size.Y + 1
+			end
+		elseif doorModel:IsA("BasePart") then
+			slideHeight = doorModel.Size.Y + 1
+			table.insert(parts, {
+				part = doorModel,
+				closedCFrame = doorModel.CFrame,
+				canCollide = doorModel.CanCollide,
+			})
+		end
+		for _, desc in ipairs(doorModel:GetDescendants()) do
+			if desc:IsA("BasePart") then
+				table.insert(parts, {
+					part = desc,
+					closedCFrame = desc.CFrame,
+					canCollide = desc.CanCollide,
+				})
+			end
+		end
+	else
+		warn("[Stage4] Client missing Door" .. doorIndex .. " in Workspace.Stage4.Stage4_Door")
+	end
+
+	local prompt = nil
+	if ssObj then
+		prompt = ssObj:IsA("ProximityPrompt") and ssObj or ssObj:FindFirstChildWhichIsA("ProximityPrompt", true)
+	end
+
+	doorCache[doorIndex] = {
+		parts = parts,
+		prompt = prompt,
+		slideHeight = slideHeight,
+		tweens = {},
+	}
+	return doorCache[doorIndex]
+end
+
+local function playDoorSound(parentPart)
+	if not parentPart then return end
+	local sound = Instance.new("Sound")
+	sound.SoundId = DOOR_SOUND_ID
+	sound.Volume = 0.8
+	sound.Parent = parentPart
+	sound:Play()
+	sound.Ended:Connect(function() sound:Destroy() end)
+	task.delay(5, function()
+		if sound.Parent then sound:Destroy() end
+	end)
+end
+
+local function openDoor(doorIndex)
+	local info = cacheDoor(doorIndex)
+	if not info then return end
+
+	if info.prompt and info.prompt.Parent then
+		info.prompt.Enabled = false
+	end
+	for _, tw in ipairs(info.tweens) do
+		tw:Cancel()
+	end
+	table.clear(info.tweens)
+
+	if info.parts[1] and info.parts[1].part then
+		playDoorSound(info.parts[1].part)
+	end
+
+	local tweenInfo = TweenInfo.new(DOOR_TWEEN_DURATION, Enum.EasingStyle.Quint, Enum.EasingDirection.InOut)
+	for _, entry in ipairs(info.parts) do
+		if entry.part and entry.part.Parent then
+			entry.part.CanCollide = false
+			local targetCFrame = entry.closedCFrame + Vector3.new(0, info.slideHeight, 0)
+			local tw = TweenService:Create(entry.part, tweenInfo, { CFrame = targetCFrame })
+			table.insert(info.tweens, tw)
+			tw:Play()
+		end
+	end
+end
+
+local function resetAllDoors()
+	for i = 1, 5 do
+		local info = cacheDoor(i)
+		if info then
+			for _, tw in ipairs(info.tweens) do
+				tw:Cancel()
+			end
+			table.clear(info.tweens)
+			for _, entry in ipairs(info.parts) do
+				if entry.part and entry.part.Parent then
+					entry.part.CFrame = entry.closedCFrame
+					entry.part.CanCollide = entry.canCollide
+				end
+			end
+			if info.prompt and info.prompt.Parent then
+				info.prompt.Enabled = true
+			end
+		end
+	end
+end
+
+task.defer(function()
+	for i = 1, 5 do
+		cacheDoor(i)
+	end
+end)
+
+remote.OnClientEvent:Connect(function(kind, data)
+	if kind == "S4DoorOpen" and type(data) == "table" and data.doorIndex then
+		openDoor(data.doorIndex)
+	elseif kind == "S4DoorsReset" then
+		resetAllDoors()
+	end
+end)
