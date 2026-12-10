@@ -1,0 +1,803 @@
+-- Stage4ChaseServer (Location: ServerScriptService)
+-- All-in-one Stage 4 Zombie Chase & Door server synced with AhmanetGameServer & StarterGui.Stage4.New
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local ServerStorage = game:GetService("ServerStorage")
+local PhysicsService = game:GetService("PhysicsService")
+local TweenService = game:GetService("TweenService")
+
+-- ==================== CONFIGURATION ====================
+local CONFIG = {
+	HUB_POSITION = Vector3.new(0, 8, 100), -- Matches HUB_POSITION in AhmanetGameServer
+	BOOK_NOTICE_TEXT = "ได้รับคัมภีร์คืนชีพ",
+	BOOK_NOTICE_DURATION = 5,
+	INTRO_CUTSCENE_DURATION = 5,
+	ESCAPE_CUTSCENE_DURATION = 5,
+	HUB_VICTORY_NOTICE_TEXT = "ยินดีด้วยคุณหลบหนีออกจากพีระมิดสำเร็จ และได้ครอบครองคัมภีร์ในตำนาน",
+	ZOMBIE_SPEED = 5, -- Slightly slower than default player WalkSpeed (16)
+	ZOMBIE_CHASE_INTERVAL = 0.25,
+	REQUIRE_DOOR_ORDER = true, -- Set to false to allow opening doors in any order
+	DOOR_OPEN_DURATION = 2.5,
+	DEFAULT_DOOR_SLIDE_Y = 14,
+	FLASH_WAIT_BEFORE_WARP = 0.35,
+	FLASH_WAIT_AFTER_WARP = 0.15,
+	DOOR_QUESTIONS = {
+		[1] = { question = "2x + 4 = 14", answer = 5 },
+		[2] = { question = "3x - 5 = 16", answer = 7 },
+		[3] = { question = "4x + 6 = 30", answer = 6 },
+		[4] = { question = "5x - 10 = 25", answer = 7 },
+		[5] = { question = "2(x + 3) = 20", answer = 7 },
+	},
+}
+
+-- ==================== REMOTE & WORLD VALIDATION ====================
+local remote = ReplicatedStorage:WaitForChild("AhmanetAdventureEvent", 15)
+if not remote then
+	warn("[Stage4] Missing RemoteEvent: ReplicatedStorage.AhmanetAdventureEvent")
+	return
+end
+
+local stage4Folder = workspace:WaitForChild("Stage4", 15)
+if not stage4Folder then
+	warn("[Stage4] Missing Folder: Workspace.Stage4")
+	return
+end
+
+local function findChildWarn(parent, name)
+	local obj = parent and parent:FindFirstChild(name)
+	if not obj then
+		warn("[Stage4] Missing object: " .. (parent and parent:GetFullName() or "nil") .. "." .. name)
+	end
+	return obj
+end
+
+local bookModel = findChildWarn(stage4Folder, "Book")
+local pickupPart = bookModel and findChildWarn(bookModel, "Pickup")
+local pickupPrompt = pickupPart and pickupPart:FindFirstChildWhichIsA("ProximityPrompt", true)
+if pickupPart and not pickupPrompt then
+	warn("[Stage4] Missing ProximityPrompt inside Workspace.Stage4.Book.Pickup")
+end
+
+local stage4Warp = findChildWarn(stage4Folder, "Stage4_Warp")
+local startTarget = findChildWarn(stage4Folder, "Start_Target")
+local stage4Start = findChildWarn(stage4Folder, "Stage4_Start")
+local spawnZombiePart = findChildWarn(stage4Folder, "Spawn_Zombie")
+local cam1Part = findChildWarn(stage4Folder, "Cam1")
+local stage4End = findChildWarn(stage4Folder, "Stage4_End")
+local ssDoorFolder = findChildWarn(stage4Folder, "ss_door")
+local stage4DoorFolder = findChildWarn(stage4Folder, "Stage4_Door")
+local zombieTemplate = findChildWarn(ServerStorage, "Zombie")
+
+local function syncMainPlayerProgress(player, stage, checkpointPos, resetFullGame)
+	player:SetAttribute("CurrentStage", stage)
+	player:SetAttribute("CheckpointStage", stage)
+	if typeof(checkpointPos) == "Vector3" then
+		player:SetAttribute("CheckpointPosition", checkpointPos)
+	end
+	if resetFullGame then
+		player:SetAttribute("RulesAccepted", false)
+		player:SetAttribute("DoorProgress", 1)
+		player:SetAttribute("HasLifeGem", false)
+		player:SetAttribute("HasDeathGem", false)
+		player:SetAttribute("HasBlueRelic", false)
+		player:SetAttribute("HasGoldRelic", false)
+		player:SetAttribute("MechanismCorrect", 0)
+		player:SetAttribute("MechanismWrong", 0)
+		remote:FireClient(player, "GemStatus", {})
+	end
+	local leaderstats = player:FindFirstChild("leaderstats")
+	local stageValue = leaderstats and leaderstats:FindFirstChild("Stage")
+	if stageValue then
+		stageValue.Value = stage
+	end
+end
+
+-- ==================== COLLISION GROUPS & DOOR SETUP ====================
+local ZOMBIE_GROUP = "Stage4Zombie"
+local DOOR_GROUP = "Stage4Door"
+
+pcall(function() PhysicsService:RegisterCollisionGroup(ZOMBIE_GROUP) end)
+pcall(function() PhysicsService:RegisterCollisionGroup(DOOR_GROUP) end)
+pcall(function()
+	PhysicsService:CollisionGroupSetCollidable(ZOMBIE_GROUP, DOOR_GROUP, false)
+	PhysicsService:CollisionGroupSetCollidable(ZOMBIE_GROUP, ZOMBIE_GROUP, false)
+end)
+
+local doorCache = {}
+local serverDoorOpen = {}
+
+local function setupStage4Doors()
+	if not stage4DoorFolder then return end
+
+	for i = 1, 5 do
+		local doorModel = findChildWarn(stage4DoorFolder, "Door" .. i)
+		if doorModel then
+			local parts = {}
+			local slideHeight = CONFIG.DEFAULT_DOOR_SLIDE_Y
+			local pivotCFrame = doorModel:GetPivot()
+
+			if doorModel:IsA("Model") then
+				local ok, _, size = pcall(function() return doorModel:GetBoundingBox() end)
+				if ok and size and size.Y > 1 then
+					slideHeight = size.Y + 1
+				end
+			elseif doorModel:IsA("BasePart") then
+				slideHeight = doorModel.Size.Y + 1
+				doorModel.Anchored = true
+				doorModel.CollisionGroup = DOOR_GROUP
+				table.insert(parts, {
+					part = doorModel,
+					closedCFrame = doorModel.CFrame,
+					canCollide = doorModel.CanCollide,
+					doorSide = tonumber(doorModel:GetAttribute("DoorSide")),
+				})
+			end
+
+			for _, desc in ipairs(doorModel:GetDescendants()) do
+				if desc:IsA("BasePart") then
+					desc.Anchored = true
+					desc.CollisionGroup = DOOR_GROUP
+					table.insert(parts, {
+						part = desc,
+						closedCFrame = desc.CFrame,
+						canCollide = desc.CanCollide,
+						doorSide = tonumber(desc:GetAttribute("DoorSide")),
+					})
+				end
+			end
+
+			doorCache[i] = {
+				model = doorModel,
+				pivot = pivotCFrame,
+				parts = parts,
+				slideHeight = slideHeight,
+				tweens = {},
+			}
+			serverDoorOpen[i] = false
+		end
+	end
+end
+
+setupStage4Doors()
+
+local function playStage1StyleDoorEffects(anchorPart, playbackSpeed)
+	if not anchorPart then return end
+
+	local sound = Instance.new("Sound")
+	sound.Name = "Stage4StoneDoorSound"
+	sound.SoundId = "rbxasset://sounds/electronicpingshort.wav"
+	sound.Volume = 0.7
+	sound.PlaybackSpeed = playbackSpeed or 0.72
+	sound.Parent = anchorPart
+	sound:Play()
+	task.delay(4, function()
+		if sound and sound.Parent then sound:Destroy() end
+	end)
+
+	local emitter = Instance.new("ParticleEmitter")
+	emitter.Texture = "rbxasset://textures/particles/smoke_main.dds"
+	emitter.Rate = 0
+	emitter.Lifetime = NumberRange.new(0.6, 1.4)
+	emitter.Speed = NumberRange.new(2, 6)
+	emitter.SpreadAngle = Vector2.new(180, 90)
+	emitter.Size = NumberSequence.new({
+		NumberSequenceKeypoint.new(0, 0.6),
+		NumberSequenceKeypoint.new(1, 0),
+	})
+	emitter.Parent = anchorPart
+	emitter:Emit(28)
+	task.delay(2, function()
+		if emitter and emitter.Parent then emitter:Destroy() end
+	end)
+
+	local glow = Instance.new("PointLight")
+	glow.Color = Color3.fromRGB(255, 196, 106)
+	glow.Brightness = 2.2
+	glow.Range = 22
+	glow.Parent = anchorPart
+	task.delay(1.2, function()
+		if glow and glow.Parent then glow:Destroy() end
+	end)
+end
+
+local function openStage4Door(doorIndex)
+	local info = doorCache[doorIndex]
+	if not info then
+		warn("[Stage4] Cannot open Door" .. tostring(doorIndex) .. ": not found in Stage4_Door")
+		return
+	end
+	if serverDoorOpen[doorIndex] then return end
+	serverDoorOpen[doorIndex] = true
+
+	print("[Stage4] Opening Door" .. tostring(doorIndex))
+
+	for _, tw in ipairs(info.tweens) do
+		tw:Cancel()
+	end
+	table.clear(info.tweens)
+
+	local anchorPart = (info.model:IsA("Model") and info.model.PrimaryPart)
+		or (info.parts[1] and info.parts[1].part)
+	playStage1StyleDoorEffects(anchorPart, 0.72)
+
+	local tweenInfo = TweenInfo.new(CONFIG.DOOR_OPEN_DURATION, Enum.EasingStyle.Quint, Enum.EasingDirection.InOut)
+	for _, entry in ipairs(info.parts) do
+		local part = entry.part
+		if part and part.Parent then
+			part.Anchored = true
+			part.CanCollide = false
+
+			local targetCFrame
+			if entry.doorSide then
+				local localOffset = info.pivot:PointToObjectSpace(entry.closedCFrame.Position)
+				local targetWorldPos = info.pivot:PointToWorldSpace(localOffset + Vector3.new(entry.doorSide * 31, 0, 0))
+				targetCFrame = (entry.closedCFrame - entry.closedCFrame.Position) + targetWorldPos
+			else
+				targetCFrame = entry.closedCFrame + Vector3.new(0, info.slideHeight, 0)
+			end
+
+			local tw = TweenService:Create(part, tweenInfo, { CFrame = targetCFrame })
+			table.insert(info.tweens, tw)
+			tw:Play()
+		end
+	end
+end
+
+local function closeStage4Door(doorIndex)
+	local info = doorCache[doorIndex]
+	if not info or not serverDoorOpen[doorIndex] then return end
+	serverDoorOpen[doorIndex] = false
+
+	for _, tw in ipairs(info.tweens) do
+		tw:Cancel()
+	end
+	table.clear(info.tweens)
+
+	local tweenInfo = TweenInfo.new(1.5, Enum.EasingStyle.Quint, Enum.EasingDirection.InOut)
+	for _, entry in ipairs(info.parts) do
+		local part = entry.part
+		if part and part.Parent then
+			part.Anchored = true
+			part.CanCollide = entry.canCollide
+			local tw = TweenService:Create(part, tweenInfo, { CFrame = entry.closedCFrame })
+			table.insert(info.tweens, tw)
+			tw:Play()
+		end
+	end
+end
+
+-- ==================== PER-PLAYER STATE ====================
+local playerStates = {}
+
+local function getState(player)
+	if not playerStates[player] then
+		playerStates[player] = {
+			hasBook = false,
+			inChaseArea = false,
+			chaseStarted = false,
+			introActive = false,
+			victoryActive = false,
+			doorsOpened = {},
+			doorsOpenedCount = 0,
+			activeDoorIndex = nil,
+			activeQuestionToken = nil,
+			zombies = {},
+			warpBusy = false,
+			startDebounce = 0,
+			endDebounce = 0,
+			runId = 0,
+			savedWalkSpeed = 16,
+			savedJumpPower = 50,
+			savedJumpHeight = 7.2,
+			movementLocked = false,
+		}
+	end
+	return playerStates[player]
+end
+
+local function syncDoorsWithActivePlayers()
+	for i = 1, 5 do
+		local neededBySomeone = false
+		for plr, st in pairs(playerStates) do
+			if plr.Parent and st.inChaseArea and not st.victoryActive and st.doorsOpened[i] then
+				neededBySomeone = true
+				break
+			end
+		end
+		if not neededBySomeone and serverDoorOpen[i] then
+			closeStage4Door(i)
+		end
+	end
+end
+
+local function playerFromHit(hit)
+	local character = hit and hit:FindFirstAncestorOfClass("Model")
+	if not character then return nil, nil end
+	local player = Players:GetPlayerFromCharacter(character)
+	return player, character
+end
+
+local function setPlayerMovementLocked(player, locked)
+	local state = getState(player)
+	local char = player.Character
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	if not hum then return end
+
+	if locked and not state.movementLocked then
+		state.savedWalkSpeed = hum.WalkSpeed > 0 and hum.WalkSpeed or 16
+		state.savedJumpPower = hum.JumpPower > 0 and hum.JumpPower or 50
+		state.savedJumpHeight = hum.JumpHeight > 0 and hum.JumpHeight or 7.2
+		hum.WalkSpeed = 0
+		hum.JumpPower = 0
+		hum.JumpHeight = 0
+		state.movementLocked = true
+	elseif not locked and state.movementLocked then
+		hum.WalkSpeed = state.savedWalkSpeed
+		hum.JumpPower = state.savedJumpPower
+		hum.JumpHeight = state.savedJumpHeight
+		state.movementLocked = false
+	end
+end
+
+local function clearPlayerZombies(player)
+	local state = playerStates[player]
+	if not state then return end
+	for _, zombie in ipairs(state.zombies) do
+		if zombie and zombie.Parent then
+			zombie:Destroy()
+		end
+	end
+	table.clear(state.zombies)
+end
+
+local function freezePlayerZombies(player)
+	local state = playerStates[player]
+	if not state then return end
+	for _, zombie in ipairs(state.zombies) do
+		if zombie and zombie.Parent then
+			local hum = zombie:FindFirstChildOfClass("Humanoid")
+			local root = zombie:FindFirstChild("HumanoidRootPart") or zombie.PrimaryPart
+			if hum then
+				hum.WalkSpeed = 0
+				if root then hum:MoveTo(root.Position) end
+			end
+			if root then root.Anchored = true end
+		end
+	end
+end
+
+local function resetChaseState(player)
+	local state = getState(player)
+	state.runId += 1
+	state.chaseStarted = false
+	state.introActive = false
+	state.victoryActive = false
+	state.activeDoorIndex = nil
+	state.activeQuestionToken = nil
+	state.doorsOpenedCount = 0
+	state.movementLocked = false
+	table.clear(state.doorsOpened)
+	clearPlayerZombies(player)
+	syncDoorsWithActivePlayers()
+
+	remote:FireClient(player, "S4CutsceneEnd")
+	remote:FireClient(player, "S4EscapeEnd")
+end
+
+-- ==================== ZOMBIE SPAWNING & AI ====================
+local function spawnZombieForPlayer(player, startFrozen)
+	if not zombieTemplate then
+		warn("[Stage4] Cannot spawn zombie: ServerStorage.Zombie is missing")
+		return nil
+	end
+	if not spawnZombiePart then
+		warn("[Stage4] Cannot spawn zombie: Workspace.Stage4.Spawn_Zombie is missing")
+		return nil
+	end
+
+	local state = getState(player)
+	local currentRunId = state.runId
+	local zombieIndex = #state.zombies + 1
+
+	local zombie = zombieTemplate:Clone()
+	zombie.Name = "Stage4Zombie_" .. player.UserId .. "_" .. zombieIndex
+
+	local humanoid = zombie:FindFirstChildOfClass("Humanoid")
+	local root = zombie:FindFirstChild("HumanoidRootPart")
+		or zombie.PrimaryPart
+		or zombie:FindFirstChild("Torso")
+		or zombie:FindFirstChild("UpperTorso")
+
+	if not humanoid or not root then
+		warn("[Stage4] ServerStorage.Zombie must contain a Humanoid and HumanoidRootPart/PrimaryPart")
+		zombie:Destroy()
+		return nil
+	end
+
+	for _, desc in ipairs(zombie:GetDescendants()) do
+		if desc:IsA("BasePart") then
+			desc.Anchored = false
+			desc.CollisionGroup = ZOMBIE_GROUP
+		end
+	end
+
+	local offsetX = ((zombieIndex - 1) % 3 - 1) * 3
+	local offsetZ = math.floor((zombieIndex - 1) / 3) * 3
+	local spawnCFrame = spawnZombiePart.CFrame * CFrame.new(offsetX, 3.5, offsetZ)
+	zombie:PivotTo(spawnCFrame)
+	zombie.Parent = workspace
+
+	pcall(function() root:SetNetworkOwner(nil) end)
+
+	humanoid.WalkSpeed = startFrozen and 0 or CONFIG.ZOMBIE_SPEED
+	table.insert(state.zombies, zombie)
+
+	local killTriggered = false
+	local function onZombieTouch(hit)
+		if killTriggered then return end
+		if state.runId ~= currentRunId or state.introActive or state.victoryActive or not state.chaseStarted then
+			return
+		end
+		local hitPlayer, hitChar = playerFromHit(hit)
+		if hitPlayer ~= player or not hitChar then return end
+		local targetHumanoid = hitChar:FindFirstChildOfClass("Humanoid")
+		if targetHumanoid and targetHumanoid.Health > 0 then
+			killTriggered = true
+			targetHumanoid.Health = 0
+		end
+	end
+
+	for _, desc in ipairs(zombie:GetDescendants()) do
+		if desc:IsA("BasePart") then
+			desc.Touched:Connect(onZombieTouch)
+		end
+	end
+
+	task.spawn(function()
+		local lastPos = root.Position
+		local stuckTimer = 0
+		while zombie.Parent and humanoid.Health > 0 and player.Parent do
+			if state.runId ~= currentRunId or not state.chaseStarted then
+				break
+			end
+			if state.victoryActive then
+				humanoid.WalkSpeed = 0
+				humanoid:MoveTo(root.Position)
+				break
+			end
+			if state.introActive then
+				humanoid.WalkSpeed = 0
+				humanoid:MoveTo(root.Position)
+			else
+				humanoid.WalkSpeed = CONFIG.ZOMBIE_SPEED
+				local char = player.Character
+				local targetRoot = char and char:FindFirstChild("HumanoidRootPart")
+				local targetHum = char and char:FindFirstChildOfClass("Humanoid")
+				if targetRoot and targetHum and targetHum.Health > 0 then
+					humanoid:MoveTo(targetRoot.Position)
+					local distToPlayer = (targetRoot.Position - root.Position).Magnitude
+					local moved = (root.Position - lastPos).Magnitude
+					if distToPlayer > 5 and moved < 0.4 then
+						stuckTimer += CONFIG.ZOMBIE_CHASE_INTERVAL
+						if stuckTimer >= 0.75 then
+							humanoid.Jump = true
+							stuckTimer = 0
+						end
+					else
+						stuckTimer = 0
+					end
+					lastPos = root.Position
+				end
+			end
+			task.wait(CONFIG.ZOMBIE_CHASE_INTERVAL)
+		end
+	end)
+
+	return zombie
+end
+
+-- ==================== STEP 2: BOOK PICKUP ====================
+if pickupPrompt then
+	pickupPrompt.Triggered:Connect(function(player)
+		local state = getState(player)
+		if state.hasBook then return end
+		state.hasBook = true
+
+		player:SetAttribute("Stage4HasBook", true)
+		remote:FireClient(player, "TimerStop")
+		remote:FireClient(player, "S4Notice", {
+			text = CONFIG.BOOK_NOTICE_TEXT,
+			duration = CONFIG.BOOK_NOTICE_DURATION,
+		})
+	end)
+end
+
+-- ==================== STEP 3: WARP TO START_TARGET ====================
+if stage4Warp then
+	stage4Warp.Touched:Connect(function(hit)
+		local player, character = playerFromHit(hit)
+		if not player or not character then return end
+		local state = getState(player)
+		if not state.hasBook or state.warpBusy then return end
+		if not startTarget then
+			warn("[Stage4] Cannot warp: Workspace.Stage4.Start_Target is missing")
+			return
+		end
+
+		state.warpBusy = true
+		state.inChaseArea = true
+		syncMainPlayerProgress(player, 4, startTarget.Position + Vector3.new(0, 4, 0), false)
+
+		remote:FireClient(player, "TimerStop")
+		remote:FireClient(player, "FlashStart")
+		task.wait(CONFIG.FLASH_WAIT_BEFORE_WARP)
+		if character.Parent then
+			character:PivotTo(startTarget.CFrame + Vector3.new(0, 4, 0))
+		end
+		task.wait(CONFIG.FLASH_WAIT_AFTER_WARP)
+		remote:FireClient(player, "FlashEnd")
+
+		task.delay(1.5, function()
+			if playerStates[player] then
+				state.warpBusy = false
+			end
+		end)
+	end)
+end
+
+-- ==================== STEP 4: START CHASE & INTRO CUTSCENE ====================
+if stage4Start then
+	stage4Start.Touched:Connect(function(hit)
+		local player, character = playerFromHit(hit)
+		if not player or not character then return end
+		local state = getState(player)
+		if state.chaseStarted or state.victoryActive then return end
+
+		local now = os.clock()
+		if now - state.startDebounce < 1 then return end
+		state.startDebounce = now
+
+		state.inChaseArea = true
+		state.chaseStarted = true
+		state.introActive = true
+		state.runId += 1
+		local currentRunId = state.runId
+
+		local firstZombie = spawnZombieForPlayer(player, true)
+		setPlayerMovementLocked(player, true)
+
+		if cam1Part and spawnZombiePart then
+			local lookTarget = spawnZombiePart.Position + Vector3.new(0, 3, 0)
+			if firstZombie then
+				local zRoot = firstZombie:FindFirstChild("HumanoidRootPart") or firstZombie.PrimaryPart
+				if zRoot then lookTarget = zRoot.Position end
+			end
+			remote:FireClient(player, "S4CutsceneStart", {
+				from = cam1Part.Position,
+				at = lookTarget,
+				duration = CONFIG.INTRO_CUTSCENE_DURATION,
+			})
+		else
+			warn("[Stage4] Missing Cam1 or Spawn_Zombie for intro cutscene")
+		end
+
+		task.delay(CONFIG.INTRO_CUTSCENE_DURATION, function()
+			if player.Parent and state.runId == currentRunId and state.chaseStarted and not state.victoryActive then
+				state.introActive = false
+				setPlayerMovementLocked(player, false)
+				remote:FireClient(player, "S4CutsceneEnd")
+			end
+		end)
+	end)
+end
+
+-- ==================== STEP 5 & 6: 5 DOORS & EXTRA ZOMBIES ====================
+local function parseNumericAnswer(rawText)
+	if type(rawText) ~= "string" then return nil end
+	local cleaned = string.gsub(rawText, "%s+", "")
+	local direct = tonumber(cleaned)
+	if direct then return direct end
+	local eqMatch = string.match(cleaned, "^[xX]=(%-?%d+%.?%d*)$")
+	if eqMatch then
+		return tonumber(eqMatch)
+	end
+	return nil
+end
+
+if ssDoorFolder then
+	for i = 1, 5 do
+		local ssObj = findChildWarn(ssDoorFolder, "ss_" .. i)
+		if ssObj then
+			local prompt = ssObj:IsA("ProximityPrompt") and ssObj or ssObj:FindFirstChildWhichIsA("ProximityPrompt", true)
+			if not prompt then
+				warn("[Stage4] Missing ProximityPrompt inside Workspace.Stage4.ss_door.ss_" .. i)
+			else
+				local doorIndex = i
+				prompt.Triggered:Connect(function(player)
+					local state = getState(player)
+					if state.victoryActive or state.introActive then return end
+					if state.doorsOpened[doorIndex] then return end
+
+					if CONFIG.REQUIRE_DOOR_ORDER and doorIndex > 1 and not state.doorsOpened[doorIndex - 1] then
+						remote:FireClient(player, "S4Notice", {
+							text = "ต้องปลดล็อกประตูที่ " .. (doorIndex - 1) .. " ก่อน",
+							duration = 2.5,
+						})
+						return
+					end
+
+					local qData = CONFIG.DOOR_QUESTIONS[doorIndex]
+					if not qData then
+						warn("[Stage4] Missing question config for door " .. doorIndex)
+						return
+					end
+
+					local token = tostring(state.runId) .. "_" .. tostring(doorIndex) .. "_" .. tostring(math.floor(os.clock() * 1000))
+					state.activeDoorIndex = doorIndex
+					state.activeQuestionToken = token
+
+					remote:FireClient(player, "S4Question", {
+						token = token,
+						index = doorIndex,
+						total = 5,
+						question = qData.question,
+					})
+				end)
+			end
+		end
+	end
+end
+
+remote.OnServerEvent:Connect(function(player, action, token, answerText)
+	if action ~= "S4Answer" then return end
+	local state = getState(player)
+	if state.victoryActive or state.introActive then return end
+	if not token or token ~= state.activeQuestionToken then return end
+
+	local doorIndex = state.activeDoorIndex
+	state.activeQuestionToken = nil
+	state.activeDoorIndex = nil
+
+	if not doorIndex or state.doorsOpened[doorIndex] then return end
+	local qData = CONFIG.DOOR_QUESTIONS[doorIndex]
+	if not qData then return end
+
+	local submittedNumber = parseNumericAnswer(tostring(answerText or ""))
+	if submittedNumber ~= nil and math.abs(submittedNumber - qData.answer) < 0.0001 then
+		state.doorsOpened[doorIndex] = true
+		state.doorsOpenedCount += 1
+
+		openStage4Door(doorIndex)
+		remote:FireClient(player, "S4Notice", {
+			text = "คำตอบถูกต้อง! ประตูที่ " .. doorIndex .. " กำลังเปิด",
+			duration = 2.5,
+		})
+
+		if state.chaseStarted then
+			spawnZombieForPlayer(player, false)
+		end
+	else
+		remote:FireClient(player, "S4Notice", {
+			text = "คำตอบไม่ถูกต้อง ประตูยังไม่เปิด ลองคำนวณใหม่อีกครั้ง",
+			duration = 2.5,
+		})
+	end
+end)
+
+-- ==================== STEP 8: END SENSOR & VICTORY ====================
+if stage4End then
+	stage4End.Touched:Connect(function(hit)
+		local player, character = playerFromHit(hit)
+		if not player or not character then return end
+		local state = getState(player)
+		if state.victoryActive then return end
+
+		local now = os.clock()
+		if now - state.endDebounce < 1.5 then return end
+		state.endDebounce = now
+
+		if state.doorsOpenedCount < 5 then
+			remote:FireClient(player, "S4Notice", {
+				text = "ต้องปลดล็อกประตูให้ครบทั้ง 5 บานก่อน (" .. state.doorsOpenedCount .. "/5)",
+				duration = 3,
+			})
+			return
+		end
+
+		state.victoryActive = true
+		state.activeDoorIndex = nil
+		state.activeQuestionToken = nil
+		freezePlayerZombies(player)
+		setPlayerMovementLocked(player, true)
+
+		remote:FireClient(player, "S4EscapeStart", {
+			duration = CONFIG.ESCAPE_CUTSCENE_DURATION,
+		})
+
+		local currentRunId = state.runId
+		task.delay(CONFIG.ESCAPE_CUTSCENE_DURATION, function()
+			if not player.Parent or state.runId ~= currentRunId then return end
+
+			remote:FireClient(player, "FlashStart")
+			task.wait(CONFIG.FLASH_WAIT_BEFORE_WARP)
+
+			remote:FireClient(player, "S4EscapeEnd")
+			clearPlayerZombies(player)
+
+			-- Reset progress and gems back to starting HUB_POSITION (Vector3.new(0, 8, 100))
+			syncMainPlayerProgress(player, 0, CONFIG.HUB_POSITION, true)
+			player:SetAttribute("Stage4HasBook", false)
+
+			local char = player.Character
+			if char and char.Parent then
+				local root = char:FindFirstChild("HumanoidRootPart")
+				if root then
+					root.AssemblyLinearVelocity = Vector3.zero
+				end
+				char:PivotTo(CFrame.new(CONFIG.HUB_POSITION))
+			end
+
+			setPlayerMovementLocked(player, false)
+			state.hasBook = false
+			state.inChaseArea = false
+			state.chaseStarted = false
+			state.introActive = false
+			state.victoryActive = false
+			state.doorsOpenedCount = 0
+			table.clear(state.doorsOpened)
+
+			syncDoorsWithActivePlayers()
+
+			task.wait(CONFIG.FLASH_WAIT_AFTER_WARP)
+			remote:FireClient(player, "FlashEnd")
+
+			-- Show final congratulatory GUI message at the starting HUB
+			task.wait(0.15)
+			if player.Parent then
+				remote:FireClient(player, "S4Notice", {
+					text = CONFIG.HUB_VICTORY_NOTICE_TEXT,
+				})
+			end
+		end)
+	end)
+end
+
+-- ==================== STEP 7: DEATH & RESPAWN HANDLING ====================
+local function bindPlayer(player)
+	getState(player)
+
+	player.CharacterAdded:Connect(function(character)
+		local state = getState(player)
+		state.movementLocked = false
+		local humanoid = character:WaitForChild("Humanoid", 10)
+
+		if state.inChaseArea and not state.victoryActive and startTarget then
+			task.delay(0.2, function()
+				if character.Parent then
+					character:PivotTo(startTarget.CFrame + Vector3.new(0, 4, 0))
+				end
+			end)
+		end
+
+		if humanoid then
+			humanoid.Died:Connect(function()
+				if state.inChaseArea and not state.victoryActive then
+					resetChaseState(player)
+				end
+			end)
+		end
+	end)
+end
+
+Players.PlayerAdded:Connect(bindPlayer)
+Players.PlayerRemoving:Connect(function(player)
+	clearPlayerZombies(player)
+	playerStates[player] = nil
+	syncDoorsWithActivePlayers()
+end)
+for _, player in ipairs(Players:GetPlayers()) do
+	bindPlayer(player)
+end
+
+print("[Stage4] Stage4ChaseServer initialized (synced with AhmanetGameServer HUB_POSITION)")
