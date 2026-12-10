@@ -1,0 +1,532 @@
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local CollectionService = game:GetService("CollectionService")
+local TweenService = game:GetService("TweenService")
+
+local remote = ReplicatedStorage:WaitForChild("AhmanetAdventureEvent")
+
+-- If true, the next question is sent automatically after a correct answer
+local AUTO_SHOW_NEXT_QUESTION = true
+
+local START_POSITION = Vector3.new(5400, 20, -500)
+local HALL_POSITION = Vector3.new(524.265, 231.998, 59.262)
+local HALL_CHECKPOINT = Vector3.new(524.265, 231.998, 59.262)
+local questions = {
+	{q="x + 4 = 9", a=5}, {q="2x + 3 = 13", a=5},
+	{q="3x - 4 = 11", a=5}, {q="4x + 2 = 18", a=4},
+	{q="5x - 7 = 13", a=4}, {q="2(x + 3) = 16", a=5},
+	{q="3(x - 1) = 12", a=5}, {q="x / 2 + 3 = 8", a=10},
+	{q="6x - 5 = 19", a=4}, {q="7 + 2x = 19", a=6},
+}
+local runs = {}
+local rng = Random.new()
+local gemGateDebounce = {}
+local connectedGemPrompts = {}
+local connectedRestPads = {}
+local connectedAnswerPads = {}
+local connectedPits = {}
+
+local function playerFromHit(hit)
+	local character = hit and hit:FindFirstAncestorOfClass("Model")
+	return character and Players:GetPlayerFromCharacter(character), character
+end
+
+local function shuffledQuestions()
+	local pool = table.clone(questions)
+	for i = #pool, 2, -1 do
+		local j = rng:NextInteger(1, i)
+		pool[i], pool[j] = pool[j], pool[i]
+	end
+	local result = {}
+	for i = 1, 5 do result[i] = pool[i] end
+	return result
+end
+
+local function resetRun(player)
+	if not player or player:GetAttribute("CurrentStage") ~= 3 or player:GetAttribute("Stage3HallReached") then return end
+	player:SetAttribute("Stage3CheckpointActivated", false)
+	local selected = shuffledQuestions()
+	local choices = {}
+	for i, item in ipairs(selected) do
+		local distractor = item.a + rng:NextInteger(1, 4) * (rng:NextInteger(0, 1) == 0 and -1 or 1)
+		local answerSide = rng:NextInteger(1, 2)
+		choices[i] = answerSide == 1 and {item.a, distractor} or {distractor, item.a}
+	end
+	runs[player] = {selected=selected, choices=choices, step=1, shown={}, lastSent={}, complete=false, busy=false}
+	player:SetAttribute("Stage3Step", 1)
+	player:SetAttribute("Stage3Correct", 0)
+	player:SetAttribute("Stage3Complete", false)
+	player:SetAttribute("Stage3GemsPlaced", false)
+	remote:FireClient(player, "Stage3Restart", "เริ่มด่านกระโดดใหม่ โจทย์ถูกสลับแล้ว")
+end
+
+local function ensureRun(player)
+	if not runs[player] and player:GetAttribute("CurrentStage") == 3 and not player:GetAttribute("Stage3HallReached") then
+		resetRun(player)
+	end
+	return runs[player]
+end
+
+-- Sends the question for a row to the client (same payload as the original script)
+local function sendQuestion(player, run, row)
+	local item = run.selected[row]
+	local pair = run.choices[row]
+	if not item or not pair then return end
+	run.shown[row] = true
+	run.lastSent[row] = os.clock()
+	remote:FireClient(player, "Stage3Question", {
+		row=row, total=5, question=item.q,
+		choiceA=pair[1], choiceB=pair[2],
+	})
+end
+
+local function showQuestion(player, row)
+	local run = ensureRun(player)
+	if not run or run.complete or row == nil or row ~= run.step then return end
+	if not run.shown[row] then
+		sendQuestion(player, run, row)
+	else
+		-- Resend the current question if the player steps on the rest pad again (4s cooldown)
+		local last = run.lastSent[row] or 0
+		if os.clock() - last > 4 then
+			sendQuestion(player, run, row)
+		end
+	end
+end
+
+local function connectRestPad(restPad)
+	if connectedRestPads[restPad] then return end
+	connectedRestPads[restPad] = true
+	restPad.Touched:Connect(function(hit)
+		local player = playerFromHit(hit)
+		if not player or player:GetAttribute("CurrentStage") ~= 3 then return end
+		showQuestion(player, tonumber(restPad:GetAttribute("Stage3Row")))
+	end)
+end
+
+local function connectAnswerPad(pad)
+	if connectedAnswerPads[pad] then return end
+	connectedAnswerPads[pad] = true
+	pad.Touched:Connect(function(hit)
+		local player, character = playerFromHit(hit)
+		if not player or player:GetAttribute("CurrentStage") ~= 3 or player:GetAttribute("Stage3HallReached") then return end
+		local run = ensureRun(player)
+		if not run or run.complete or run.busy then return end
+		local row = tonumber(pad:GetAttribute("Stage3Row"))
+		local choice = tonumber(pad:GetAttribute("Stage3Choice"))
+		if not row or not choice then return end
+		if row ~= run.step then return end
+		if not run.shown[row] then
+			-- Player reached the answer pads without the question being sent yet: send it now
+			sendQuestion(player, run, row)
+			remote:FireClient(player, "Notice", "ยืนบนแท่นพักตรงกลางเพื่ออ่านโจทย์ก่อนเลือกแป้น A หรือ B")
+			return
+		end
+		run.busy = true
+		if run.choices[row][choice] == run.selected[row].a then
+			run.step += 1
+			player:SetAttribute("Stage3Step", run.step)
+			player:SetAttribute("Stage3Correct", run.step - 1)
+			remote:FireClient(player, "Stage3Progress", {correct=run.step-1,total=5})
+			if run.step > 5 then
+				run.complete = true
+				player:SetAttribute("Stage3Complete", true)
+				remote:FireClient(player, "Notice", "ผ่านครบ 5 ข้อแล้ว เดินตามทางแคบและรูปปั้นอะดูบิสไปยังประตูอัญมณี")
+			elseif AUTO_SHOW_NEXT_QUESTION then
+				local nextRow = run.step
+				task.delay(0.8, function()
+					if runs[player] == run and not run.complete and run.step == nextRow and not run.shown[nextRow] then
+						sendQuestion(player, run, nextRow)
+					end
+				end)
+			end
+		else
+			remote:FireClient(player, "Stage3Restart", "คำตอบยังไม่ถูก ตกลงสู่หลุมลึกและเริ่มใหม่พร้อมโจทย์ชุดใหม่")
+			local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+			if humanoid then humanoid.Health = 0 end
+		end
+		task.delay(0.65, function()
+			if runs[player] == run then run.busy = false end
+		end)
+	end)
+end
+
+local function connectPit(pit)
+	if connectedPits[pit] then return end
+	connectedPits[pit] = true
+	pit.Touched:Connect(function(hit)
+		local player, character = playerFromHit(hit)
+		if not player or player:GetAttribute("CurrentStage") ~= 3 or player:GetAttribute("Stage3HallReached") then return end
+		local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+		if humanoid then humanoid.Health = 0 end
+	end)
+end
+
+local restPads = CollectionService:GetTagged("Stage3QuestionRest")
+local answerPads = CollectionService:GetTagged("Stage3AnswerPad")
+
+-- ===== Row/choice setup for answer pads and rest pads =====
+local function describePad(pad)
+	return pad.Name.." row="..tostring(pad:GetAttribute("Stage3Row")).." choice="..tostring(pad:GetAttribute("Stage3Choice"))
+end
+
+-- Row comes from the parent folder name (Q1..Q5), choice from the pad name (A=1, B=2)
+local function rowChoiceFromNames(pad)
+	local folder = pad.Parent
+	local row = folder and tonumber(string.match(folder.Name, "^Q(%d+)$"))
+	local choice = nil
+	if pad.Name == "A" then choice = 1 elseif pad.Name == "B" then choice = 2 end
+	return row, choice
+end
+
+local function namesAreValid()
+	if #answerPads ~= 10 then return false end
+	local seen = {}
+	for _, pad in ipairs(answerPads) do
+		local row, choice = rowChoiceFromNames(pad)
+		if not row or not choice or row < 1 or row > 5 then return false end
+		local key = row * 10 + choice
+		if seen[key] then return false end
+		seen[key] = true
+	end
+	return true
+end
+
+local function attributesAreValid()
+	if #answerPads ~= 10 then return false end
+	local rows = {}
+	for _, pad in ipairs(answerPads) do
+		local row = tonumber(pad:GetAttribute("Stage3Row"))
+		local choice = tonumber(pad:GetAttribute("Stage3Choice"))
+		if not row or not choice or row < 1 or row > 5 or (choice ~= 1 and choice ~= 2) then return false end
+		rows[row] = rows[row] or {}
+		if rows[row][choice] then return false end
+		rows[row][choice] = true
+	end
+	for row = 1, 5 do
+		if not rows[row] or not rows[row][1] or not rows[row][2] then return false end
+	end
+	return true
+end
+
+-- Default travel direction comes from the constants; replaced below when names are valid
+local travelAxis = Vector3.new(HALL_POSITION.X - START_POSITION.X, 0, HALL_POSITION.Z - START_POSITION.Z)
+if travelAxis.Magnitude < 0.001 then travelAxis = Vector3.new(1, 0, 0) end
+travelAxis = travelAxis.Unit
+local lateralAxis = Vector3.new(-travelAxis.Z, 0, travelAxis.X)
+
+local function along(pad)
+	return pad.Position:Dot(travelAxis)
+end
+
+if namesAreValid() then
+	print("[Stage3Jump] Answer pad rows read from folder names Q1..Q5 and pad names A/B")
+	local rowSum = {}
+	for _, pad in ipairs(answerPads) do
+		local row, choice = rowChoiceFromNames(pad)
+		pad:SetAttribute("Stage3Row", row)
+		pad:SetAttribute("Stage3Choice", choice)
+		local entry = rowSum[row] or {sum = Vector3.zero, n = 0}
+		entry.sum += pad.Position
+		entry.n += 1
+		rowSum[row] = entry
+	end
+	-- Travel direction taken from the course itself (row 1 center to row 5 center)
+	if rowSum[1] and rowSum[5] then
+		local c1 = rowSum[1].sum / rowSum[1].n
+		local c5 = rowSum[5].sum / rowSum[5].n
+		local dir = Vector3.new(c5.X - c1.X, 0, c5.Z - c1.Z)
+		if dir.Magnitude > 0.001 then
+			travelAxis = dir.Unit
+			lateralAxis = Vector3.new(-travelAxis.Z, 0, travelAxis.X)
+		end
+	end
+elseif not attributesAreValid() then
+	warn("[Stage3Jump] Pad names are not Q1..Q5 / A,B and attributes are invalid. Rebuilding rows from pad positions (uses START_POSITION and HALL_POSITION).")
+	for _, pad in ipairs(answerPads) do
+		warn("[Stage3Jump]   before: "..pad:GetFullName().." -> "..describePad(pad))
+	end
+	if #answerPads == 10 then
+		local sorted = table.clone(answerPads)
+		table.sort(sorted, function(a, b) return along(a) < along(b) end)
+		for row = 1, 5 do
+			local first = sorted[row * 2 - 1]
+			local second = sorted[row * 2]
+			local c1 = tonumber(first:GetAttribute("Stage3Choice"))
+			local c2 = tonumber(second:GetAttribute("Stage3Choice"))
+			if not ((c1 == 1 and c2 == 2) or (c1 == 2 and c2 == 1)) then
+				if first.Position:Dot(lateralAxis) <= second.Position:Dot(lateralAxis) then
+					c1, c2 = 1, 2
+				else
+					c1, c2 = 2, 1
+				end
+				warn("[Stage3Jump] Choice A/B for row "..row.." was guessed from position, check that A and B are not swapped")
+			end
+			first:SetAttribute("Stage3Row", row)
+			first:SetAttribute("Stage3Choice", c1)
+			second:SetAttribute("Stage3Row", row)
+			second:SetAttribute("Stage3Choice", c2)
+		end
+		for _, pad in ipairs(answerPads) do
+			print("[Stage3Jump]   after: "..pad:GetFullName().." -> "..describePad(pad))
+		end
+	else
+		warn("[Stage3Jump] Expected 10 answer pads but found "..#answerPads..". Cannot rebuild rows automatically.")
+	end
+end
+
+-- Rest pads: each one belongs to the first answer row at or ahead of it along the course
+do
+	local rowPos = {}
+	for _, pad in ipairs(answerPads) do
+		local row = tonumber(pad:GetAttribute("Stage3Row"))
+		if row then
+			local p = along(pad)
+			if not rowPos[row] then rowPos[row] = {sum = 0, n = 0} end
+			rowPos[row].sum += p
+			rowPos[row].n += 1
+		end
+	end
+	local restRowsValid = #restPads > 0
+	local seen = {}
+	for _, restPad in ipairs(restPads) do
+		local row = tonumber(restPad:GetAttribute("Stage3Row"))
+		if not row or row < 1 or row > 5 then restRowsValid = false else seen[row] = true end
+	end
+	for row = 1, 5 do if not seen[row] then restRowsValid = false end end
+	if not restRowsValid and #answerPads == 10 then
+		print("[Stage3Jump] Rest pad rows rebuilt from pad positions along the course")
+		for _, restPad in ipairs(restPads) do
+			local p = along(restPad)
+			local chosenRow, bestAhead
+			for row = 1, 5 do
+				local info = rowPos[row]
+				if info and info.n > 0 then
+					local center = info.sum / info.n
+					local ahead = center - p
+					if ahead >= -2 and (not bestAhead or ahead < bestAhead) then
+						bestAhead = ahead
+						chosenRow = row
+					end
+				end
+			end
+			restPad:SetAttribute("Stage3Row", chosenRow or 5)
+		end
+	end
+end
+
+local restRows = {}
+for _, restPad in ipairs(restPads) do
+	local row = tonumber(restPad:GetAttribute("Stage3Row"))
+	if row then
+		restRows[#restRows + 1] = tostring(row)
+	else
+		warn("[Stage3Jump] Rest pad has no valid Stage3Row attribute: "..restPad:GetFullName())
+	end
+	connectRestPad(restPad)
+end
+for _, pad in ipairs(answerPads) do
+	if not tonumber(pad:GetAttribute("Stage3Row")) or not tonumber(pad:GetAttribute("Stage3Choice")) then
+		warn("[Stage3Jump] Answer pad missing Stage3Row or Stage3Choice: "..pad:GetFullName())
+	end
+	connectAnswerPad(pad)
+end
+print("[Stage3Jump] rest pads: "..#restPads.." (rows: "..table.concat(restRows, ",")..") | answer pads: "..#answerPads)
+if #restPads == 0 then warn("[Stage3Jump] No objects with tag Stage3QuestionRest found") end
+if #answerPads == 0 then warn("[Stage3Jump] No objects with tag Stage3AnswerPad found") end
+CollectionService:GetInstanceAddedSignal("Stage3QuestionRest"):Connect(connectRestPad)
+CollectionService:GetInstanceAddedSignal("Stage3AnswerPad"):Connect(connectAnswerPad)
+
+for _, pit in ipairs(CollectionService:GetTagged("Stage3PitKill")) do connectPit(pit) end
+CollectionService:GetInstanceAddedSignal("Stage3PitKill"):Connect(connectPit)
+
+local function openGemGate()
+	for _, leaf in ipairs(CollectionService:GetTagged("Stage3GateLeaf")) do
+		local home = leaf:GetAttribute("GateClosedPosition")
+		if typeof(home) ~= "Vector3" then
+			home = leaf.Position
+			leaf:SetAttribute("GateClosedPosition", home)
+		end
+		if not leaf:GetAttribute("Opened") then
+			leaf:SetAttribute("Opened", true)
+			leaf.CanCollide = false
+			local side = leaf:GetAttribute("GateSide") or 1
+			TweenService:Create(leaf, TweenInfo.new(3.2, Enum.EasingStyle.Quint, Enum.EasingDirection.InOut), {
+				Position = home + Vector3.new(0, 0, side * 22)
+			}):Play()
+		end
+	end
+end
+
+local world = workspace:FindFirstChild("AhmanetEgyptAdventure")
+local jumpTrial = world and world:FindFirstChild("Stage3JumpTrial")
+if jumpTrial then
+	for _, leaf in ipairs(jumpTrial:GetChildren()) do
+		if leaf.Name == "Gem Gate Leaf A" then
+			leaf:SetAttribute("GateSide", -1)
+			CollectionService:AddTag(leaf, "Stage3GateLeaf")
+		elseif leaf.Name == "Gem Gate Leaf B" then
+			leaf:SetAttribute("GateSide", 1)
+			CollectionService:AddTag(leaf, "Stage3GateLeaf")
+		end
+	end
+else
+	warn("[Stage3Jump] Workspace.AhmanetEgyptAdventure.Stage3JumpTrial not found, skipping Gem Gate Leaf A/B setup")
+end
+
+-- Gem placement prompt at the tomb gate (stage 3)
+local function handleGemGate(player)
+	local now = os.clock()
+	if gemGateDebounce[player] and now - gemGateDebounce[player] < 1 then return end
+	gemGateDebounce[player] = now
+
+	if player:GetAttribute("CurrentStage") ~= 3 then
+		warn("[Stage3Jump] "..player.Name.." pressed gem prompt but CurrentStage = "..tostring(player:GetAttribute("CurrentStage")))
+		remote:FireClient(player, "Notice", "ต้องอยู่ที่ด่าน 3 เท่านั้น")
+		return
+	end
+	local run = ensureRun(player)
+	local complete = (run and run.complete) or player:GetAttribute("Stage3Complete")
+	if not complete then
+		remote:FireClient(player, "Notice", "ต้องผ่านแป้นกระโดดให้ครบ 5 ข้อก่อน")
+		return
+	end
+	if player:GetAttribute("Stage3GemsPlaced") then
+		remote:FireClient(player, "Notice", "วางอัญมณีทั้งสองชิ้นแล้ว เดินผ่านประตูได้เลย")
+		openGemGate()
+		return
+	end
+	if not player:GetAttribute("HasLifeGem") or not player:GetAttribute("HasDeathGem") then
+		remote:FireClient(player, "Notice", "ต้องมีอัญมณีสีเขียวจากด่าน 1 และสีแดงจากด่าน 2")
+		return
+	end
+	player:SetAttribute("HasLifeGem", false)
+	player:SetAttribute("HasDeathGem", false)
+	player:SetAttribute("Stage3GemsPlaced", true)
+	player:SetAttribute("Stage3Complete", true)
+	if run then run.complete = true end
+	remote:FireClient(player, "GemStatus", {})
+	remote:FireClient(player, "Notice", "อัญมณีทั้งสองเข้าที่แล้ว ประตูสุสานกำลังเปิด")
+	openGemGate()
+end
+
+local function connectGemPrompt(prompt)
+	if connectedGemPrompts[prompt] then return end
+	connectedGemPrompts[prompt] = true
+	prompt.Triggered:Connect(handleGemGate)
+end
+
+-- Supports the tag on the prompt itself, a direct child prompt, or a prompt inside an Attachment/Model
+local function connectGemConsole(console)
+	if console:IsA("ProximityPrompt") then
+		connectGemPrompt(console)
+		return
+	end
+	local found = false
+	for _, item in ipairs(console:GetDescendants()) do
+		if item:IsA("ProximityPrompt") then
+			connectGemPrompt(item)
+			found = true
+		end
+	end
+	if not found then
+		task.spawn(function()
+			for _ = 1, 20 do
+				task.wait(0.5)
+				if not console.Parent then return end
+				local prompt = console:FindFirstChildWhichIsA("ProximityPrompt", true)
+				if prompt then connectGemPrompt(prompt) return end
+			end
+			warn("[Stage3Jump] No ProximityPrompt found in "..console:GetFullName())
+		end)
+	end
+end
+
+local gemConsoles = CollectionService:GetTagged("Stage3GemGatePrompt")
+for _, console in ipairs(gemConsoles) do connectGemConsole(console) end
+CollectionService:GetInstanceAddedSignal("Stage3GemGatePrompt"):Connect(connectGemConsole)
+
+-- Fallback: if the gem prompt has no tag, find it by the action text shown in game
+local fallbackCount = 0
+for _, item in ipairs(workspace:GetDescendants()) do
+	if item:IsA("ProximityPrompt") and string.find(item.ActionText, "วางอัญมณี", 1, true) then
+		if not connectedGemPrompts[item] then fallbackCount += 1 end
+		connectGemPrompt(item)
+	end
+end
+if #gemConsoles == 0 then
+	warn("[Stage3Jump] No object with tag Stage3GemGatePrompt, used action-text fallback. Found "..fallbackCount)
+end
+
+local hallWarps = CollectionService:GetTagged("Stage3HallWarp")
+if #hallWarps == 0 then
+	warn("[Stage3Jump] No object with tag Stage3HallWarp, there is no warp into the sarcophagus hall")
+end
+
+for _, warp in ipairs(hallWarps) do
+	warp.Touched:Connect(function(hit)
+		local player, character = playerFromHit(hit)
+		if not player or not character or player:GetAttribute("CurrentStage") ~= 3 then return end
+		if player:GetAttribute("Stage3HallReached") then return end
+		if not player:GetAttribute("Stage3Complete") or not player:GetAttribute("Stage3GemsPlaced") then
+			remote:FireClient(player, "Notice", "ผ่านโจทย์ครบ 5 ข้อและวางอัญมณีทั้งสองก่อน")
+			return
+		end
+		player:SetAttribute("Stage3HallReached", true)
+		player:SetAttribute("CheckpointStage", 3)
+		player:SetAttribute("CheckpointPosition", HALL_CHECKPOINT)
+		runs[player] = nil
+		remote:FireClient(player, "FlashStart")
+		task.wait(0.35)
+		if character.Parent then character:PivotTo(CFrame.new(HALL_POSITION)) end
+		task.wait(0.15)
+		remote:FireClient(player, "FlashEnd")
+		remote:FireClient(player, "Notice", "เข้าสู่ห้องโถงโลงศพมัมมี่แล้ว")
+	end)
+end
+
+for _, checkpoint in ipairs(CollectionService:GetTagged("PlayerCheckpoint")) do
+	if checkpoint:GetAttribute("Stage") == 3 then
+		checkpoint.Touched:Connect(function(hit)
+			local player = playerFromHit(hit)
+			if not player or player:GetAttribute("CurrentStage") ~= 3 then return end
+			if player:GetAttribute("Stage3CheckpointActivated") then return end
+			player:SetAttribute("Stage3CheckpointActivated", true)
+			player:SetAttribute("CheckpointStage", 3)
+			player:SetAttribute("CheckpointPosition", START_POSITION)
+			checkpoint.Color = Color3.fromRGB(70, 205, 112)
+			checkpoint.Material = Enum.Material.Neon
+			remote:FireClient(player, "Checkpoint", {stage=3})
+		end)
+	end
+end
+
+local function bindPlayer(player)
+	player:GetAttributeChangedSignal("CurrentStage"):Connect(function()
+		local stage = player:GetAttribute("CurrentStage")
+		if stage == 2 then
+			player:SetAttribute("Stage3HallReached", false)
+			runs[player] = nil
+		elseif stage == 3 and not player:GetAttribute("Stage3HallReached") then
+			task.defer(resetRun, player)
+		end
+	end)
+	player.CharacterAdded:Connect(function()
+		task.delay(0.4, function()
+			if player.Parent and player:GetAttribute("CurrentStage") == 3 and not player:GetAttribute("Stage3HallReached") then
+				resetRun(player)
+			end
+		end)
+	end)
+	if player:GetAttribute("CurrentStage") == 3 and not player:GetAttribute("Stage3HallReached") then
+		task.defer(resetRun, player)
+	end
+end
+
+Players.PlayerAdded:Connect(bindPlayer)
+Players.PlayerRemoving:Connect(function(player)
+	runs[player] = nil
+	gemGateDebounce[player] = nil
+end)
+for _, player in ipairs(Players:GetPlayers()) do bindPlayer(player) end
+
