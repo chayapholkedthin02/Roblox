@@ -1,0 +1,947 @@
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local CollectionService = game:GetService("CollectionService")
+local TweenService = game:GetService("TweenService")
+local RunService = game:GetService("RunService")
+local PhysicsService = game:GetService("PhysicsService")
+
+local remote = ReplicatedStorage:WaitForChild("AhmanetAdventureEvent")
+local STEP_HEIGHT = 4
+local MAX_MECHANISM_STEPS = 7
+local HUB_POSITION = Vector3.new(0, 8, 100)
+local CHECKPOINTS = {
+	[1] = Vector3.new(0, 10, -350),
+	[2] = Vector3.new(379, 6, -501),
+	[3] = Vector3.new(650, 239.667, -500),
+}
+local STAGE4_ARRIVAL = Vector3.new(523, 235, 43)
+local stage2CheckpointMarker = workspace:FindFirstChild("PyramidTriggers") and workspace.PyramidTriggers:FindFirstChild("Checkpoint_Stage2")
+local STAGE2_ARRIVAL = stage2CheckpointMarker and (stage2CheckpointMarker.Position + Vector3.new(0, 4, 0)) or Vector3.new(379, 6, -501)
+CHECKPOINTS[2] = STAGE2_ARRIVAL
+local STAGE2_GATE_OPEN = false
+local STAGE2_MAX_ATTEMPTS = 10
+local pending = {}
+local requestTokens = {}
+local doorOpen = {}
+local doorBusy = {}
+local doorCloseScheduled = {}
+local doorReopenRequested = {}
+local entranceBusy = {}
+local warpBusy = {}
+local fallBusy = {}
+local gemBusy = {}
+local acidBusy = {}
+local sarcophagusDebounce = {}
+local connectedPrompts = {}
+local lastMechanismQuestion = {}
+local mechanismLiftCount = 0
+local mechanismStartBlock
+local mechanismPromptStartCFrame
+local acidStartCFrame
+local questions = {
+	{q="x + 5 = 12", a=7}, {q="2x + 3 = 11", a=4},
+	{q="3x - 5 = 10", a=5}, {q="4x + 2 = 18", a=4},
+	{q="5x - 7 = 18", a=5}, {q="2(x + 3) = 16", a=5},
+	{q="3(x - 2) = 15", a=7}, {q="x / 2 + 4 = 10", a=12},
+	{q="2x / 3 + 1 = 9", a=12}, {q="5x + 10 = 35", a=5},
+	{q="4(x - 1) = 20", a=6}, {q="6x - 8 = 28", a=6},
+	{q="7x + 2 = 30", a=4}, {q="9 - 2x = 1", a=4},
+	{q="5x / 2 = 15", a=6}, {q="3x + 7 = 31", a=8},
+	{q="8x - 12 = 20", a=4}, {q="2(x - 5) = 14", a=12},
+	{q="x / 3 + 2 = 8", a=18}, {q="10x - 15 = 35", a=5},
+}
+local doorQuestions = {
+	[1]={q="x + 7 = 15",a=8},
+	[2]={q="4x - 3 = 21",a=6},
+	[3]={q="2(x + 4) = 22",a=7},
+	[4]={q="5x + 10 = 35",a=5},
+	[5]={q="3x - 8 = 10",a=6},
+}
+
+local function getTagged(tagName, attributeName, attributeValue)
+	for _, instance in ipairs(CollectionService:GetTagged(tagName)) do
+		if attributeName == nil or instance:GetAttribute(attributeName) == attributeValue then
+			return instance
+		end
+	end
+	return nil
+end
+
+-- ===== FIX: door lookup for Stage 1 =====
+-- Stage 4 doors may be copies of the Stage 1 doors and carry the same tags/attributes.
+-- The old getTagged() returned the FIRST match, which could be a Stage 4 door far away,
+-- so the Stage 1 door never moved. These helpers ignore anything inside Workspace.Stage4.
+local function isInStage4(inst)
+	local s4 = workspace:FindFirstChild("Stage4")
+	return s4 ~= nil and inst:IsDescendantOf(s4)
+end
+
+local function getDoorModel(index)
+	for _, inst in ipairs(CollectionService:GetTagged("PyramidDoorVisual")) do
+		if tonumber(inst:GetAttribute("DoorIndex")) == index and not isInStage4(inst) then
+			return inst
+		end
+	end
+	return nil
+end
+
+local function getDoorParts(tagName, index, model)
+	local result = {}
+	for _, part in ipairs(CollectionService:GetTagged(tagName)) do
+		if tonumber(part:GetAttribute("DoorIndex")) == index and part:IsDescendantOf(model) then
+			table.insert(result, part)
+		end
+	end
+	return result
+end
+
+local function configureDoorCollisionGroups()
+	for level=0,5 do
+		local name="AhmanetDoorPlayer"..level
+		pcall(function() PhysicsService:RegisterCollisionGroup(name) end)
+	end
+	for index=1,5 do
+		local name="AhmanetDoorBarrier"..index
+		pcall(function() PhysicsService:RegisterCollisionGroup(name) end)
+		pcall(function() PhysicsService:CollisionGroupSetCollidable(name,"Default",false) end)
+	end
+	for level=0,5 do
+		local playerGroup="AhmanetDoorPlayer"..level
+		for index=1,5 do
+			pcall(function() PhysicsService:CollisionGroupSetCollidable(playerGroup,"AhmanetDoorBarrier"..index,level>=index) end)
+		end
+		for other=0,5 do
+			pcall(function() PhysicsService:CollisionGroupSetCollidable(playerGroup,"AhmanetDoorPlayer"..other,true) end)
+		end
+	end
+	for _,barrier in ipairs(CollectionService:GetTagged("DoorOneWayBarrier")) do
+		local index=barrier:GetAttribute("DoorIndex")
+		if index then pcall(function() barrier.CollisionGroup="AhmanetDoorBarrier"..index end) end
+	end
+end
+configureDoorCollisionGroups()
+
+local function setDoorCollisionLevel(player,character,level)
+	level=math.clamp(level or 0,0,5)
+	player:SetAttribute("PassedDoorCount",level)
+	local group="AhmanetDoorPlayer"..level
+	for _,item in ipairs(character:GetDescendants()) do
+		if item:IsA("BasePart") then pcall(function() item.CollisionGroup=group end) end
+	end
+end
+
+local function updateLeaderstat(player)
+	local leaderstats = player:FindFirstChild("leaderstats")
+	local stageValue = leaderstats and leaderstats:FindFirstChild("Stage")
+	if stageValue then stageValue.Value = player:GetAttribute("CurrentStage") or 0 end
+end
+
+local function setStage(player, stage)
+	player:SetAttribute("CurrentStage", stage)
+	updateLeaderstat(player)
+end
+
+local function setCheckpoint(player, stage, position)
+	player:SetAttribute("CheckpointStage", stage)
+	player:SetAttribute("CheckpointPosition", position)
+	if (player:GetAttribute("CurrentStage") or 0) < stage then setStage(player, stage) end
+	updateLeaderstat(player)
+end
+
+local function getCharacterPlayer(hit)
+	local model = hit and hit:FindFirstAncestorOfClass("Model")
+	if not model then return nil, nil end
+	return Players:GetPlayerFromCharacter(model), model
+end
+
+local function teleportTo(player, position)
+	local character = player.Character
+	if character then character:PivotTo(CFrame.new(position)) end
+end
+
+local function flashWarp(player, position)
+	remote:FireClient(player, "FlashStart")
+	local character = player.Character
+	local root = character and character:FindFirstChild("HumanoidRootPart")
+	local light
+	if root then
+		light = Instance.new("PointLight")
+		light.Name = "WarpFlashLight"
+		light.Color = Color3.new(1,1,1)
+		light.Brightness = 0
+		light.Range = 18
+		light.Parent = root
+		TweenService:Create(light,TweenInfo.new(0.22),{Brightness=5,Range=28}):Play()
+	end
+	task.wait(0.28)
+	teleportTo(player, position)
+	remote:FireClient(player, "FlashEnd")
+	if light and light.Parent then
+		TweenService:Create(light,TweenInfo.new(0.45),{Brightness=0,Range=4}):Play()
+		task.delay(0.5,function() if light and light.Parent then light:Destroy() end end)
+	end
+end
+
+local function setupPlayer(player)
+	if player:GetAttribute("CurrentStage") == nil then
+		player:SetAttribute("CurrentStage", 0)
+		player:SetAttribute("CheckpointStage", 0)
+		player:SetAttribute("CheckpointPosition", HUB_POSITION)
+		player:SetAttribute("RulesAccepted", false)
+		player:SetAttribute("DoorProgress", 1)
+		player:SetAttribute("PassedDoorCount", 0)
+		player:SetAttribute("MechanismAttempts", 0)
+		player:SetAttribute("Stage2IntroSeen", false)
+		player:SetAttribute("HasLifeGem", false)
+		player:SetAttribute("HasDeathGem", false)
+		player:SetAttribute("HasBlueRelic", false)
+		player:SetAttribute("HasGoldRelic", false)
+		player:SetAttribute("MechanismCorrect", 0)
+		player:SetAttribute("MechanismWrong", 0)
+	end
+	local leaderstats = player:FindFirstChild("leaderstats") or Instance.new("Folder")
+	leaderstats.Name = "leaderstats"
+	leaderstats.Parent = player
+	local stageValue = leaderstats:FindFirstChild("Stage") or Instance.new("IntValue")
+	stageValue.Name = "Stage"
+	stageValue.Parent = leaderstats
+	updateLeaderstat(player)
+	player.CharacterAdded:Connect(function(character)
+		task.defer(function()
+			local root = character:WaitForChild("HumanoidRootPart", 10)
+			if root and player.Parent then
+				setDoorCollisionLevel(player,character,0)
+				character.DescendantAdded:Connect(function(item)
+					if item:IsA("BasePart") then pcall(function() item.CollisionGroup="AhmanetDoorPlayer"..(player:GetAttribute("PassedDoorCount") or 0) end) end
+				end)
+				task.wait(0.15)
+				local position = player:GetAttribute("CheckpointPosition") or HUB_POSITION
+				character:PivotTo(CFrame.new(position))
+			end
+		end)
+	end)
+	if player.Character then
+		task.defer(function()
+			local root=player.Character:FindFirstChild("HumanoidRootPart")
+			if root then player.Character:PivotTo(CFrame.new(player:GetAttribute("CheckpointPosition") or HUB_POSITION)) end
+		end)
+	end
+end
+
+Players.PlayerAdded:Connect(setupPlayer)
+Players.PlayerRemoving:Connect(function(player)
+	pending[player]=nil; requestTokens[player]=nil
+	entranceBusy[player]=nil; warpBusy[player]=nil; fallBusy[player]=nil; gemBusy[player]=nil; acidBusy[player]=nil
+	sarcophagusDebounce[player]=nil
+	lastMechanismQuestion[player]=nil
+end)
+for _, player in ipairs(Players:GetPlayers()) do setupPlayer(player) end
+
+local function announceCheckpoint(player, stage, position)
+	setCheckpoint(player, stage, position)
+	for _,visual in ipairs(CollectionService:GetTagged("CheckpointVisual")) do
+		if visual:GetAttribute("Stage")==stage then
+			for _,item in ipairs(visual:GetDescendants()) do
+				if item:IsA("BasePart") and (item:GetAttribute("CheckpointPad") or string.find(item.Name,"Pad")) then
+					item.Color=Color3.fromRGB(75,210,115)
+					item.Material=Enum.Material.Neon
+					local light=item:FindFirstChildOfClass("PointLight")
+					if light then light.Color=Color3.fromRGB(75,255,135); light.Brightness=2.5 end
+				end
+			end
+		end
+	end
+	remote:FireClient(player, "Checkpoint", {stage=stage})
+end
+
+local function newPending(player, kind, question, answer, index)
+	local token=(requestTokens[player] or 0)+1
+	requestTokens[player]=token
+	pending[player]={token=token,kind=kind,answer=answer,index=index}
+	remote:FireClient(player,"ShowPuzzle",{token=token,kind=kind,index=index,question=question})
+	task.delay(60,function()
+		if pending[player] and pending[player].token==token then
+			pending[player]=nil
+			remote:FireClient(player,"Notice","หมดเวลาตอบแล้ว เข้าใกล้กลไกเพื่อเริ่มคำถามใหม่")
+		end
+	end)
+end
+
+local function openDoor(index)
+	if doorOpen[index] then return end
+	if doorBusy[index] then doorReopenRequested[index]=true; return end
+
+	local model=getDoorModel(index)
+	if not model then
+		warn("[Door] ไม่พบ Model ที่มี Tag PyramidDoorVisual และ DoorIndex="..tostring(index).." (นอกโฟลเดอร์ Stage4) ประตูจึงไม่ขยับ")
+		return
+	end
+
+	local leaves=getDoorParts("PyramidDoorLeaf",index,model)
+	local details=getDoorParts("PyramidDoorDetail",index,model)
+	if #leaves==0 then
+		warn("[Door] พบ Model ประตู "..model:GetFullName().." แต่ไม่มีชิ้นส่วนที่ Tag PyramidDoorLeaf และ DoorIndex="..tostring(index).." อยู่ข้างใน")
+		return
+	end
+	print("[Door] เปิดประตู "..index.." -> "..model:GetFullName().." (leaf="..#leaves..", detail="..#details..")")
+
+	doorBusy[index]=true
+	doorOpen[index]=true
+
+	local anchorPart=model.PrimaryPart or model:FindFirstChildWhichIsA("BasePart",true) or leaves[1]
+	local sound=Instance.new("Sound")
+	sound.Name="StoneDoorOpening"
+	sound.SoundId="rbxasset://sounds/electronicpingshort.wav"
+	sound.Volume=0.7
+	sound.PlaybackSpeed=0.72
+	sound.Parent=anchorPart
+	sound:Play()
+	task.delay(4,function() if sound then sound:Destroy() end end)
+	local emitter=Instance.new("ParticleEmitter")
+	emitter.Texture="rbxasset://textures/particles/smoke_main.dds"
+	emitter.Rate=0
+	emitter.Lifetime=NumberRange.new(0.6,1.4)
+	emitter.Speed=NumberRange.new(2,6)
+	emitter.SpreadAngle=Vector2.new(180,90)
+	emitter.Size=NumberSequence.new({NumberSequenceKeypoint.new(0,0.6),NumberSequenceKeypoint.new(1,0)})
+	emitter.Parent=anchorPart
+	emitter:Emit(28)
+	task.delay(2,function() if emitter then emitter:Destroy() end end)
+	local glow=Instance.new("PointLight")
+	glow.Color=Color3.fromRGB(255,196,106); glow.Brightness=2.2; glow.Range=22
+	glow.Parent=anchorPart
+	task.delay(1.2,function() if glow and glow.Parent then glow:Destroy() end end)
+
+	for _,leaf in ipairs(leaves) do
+		local side=leaf:GetAttribute("DoorSide") or 1
+		local closed=leaf:GetAttribute("DoorClosedPosition")
+		if typeof(closed)~="Vector3" then closed=leaf.Position; leaf:SetAttribute("DoorClosedPosition",closed) end
+		leaf.Anchored=true
+		leaf.CanCollide=true
+		TweenService:Create(leaf,TweenInfo.new(4.2,Enum.EasingStyle.Quint,Enum.EasingDirection.InOut),{Position=closed+Vector3.new(side*31,0,0)}):Play()
+		task.delay(4.2,function() if leaf and leaf.Parent then leaf.CanCollide=false end end)
+	end
+	for _,detail in ipairs(details) do
+		local side=detail:GetAttribute("DoorSide") or 1
+		local closed=detail:GetAttribute("DoorClosedPosition")
+		if typeof(closed)~="Vector3" then closed=detail.Position; detail:SetAttribute("DoorClosedPosition",closed) end
+		detail.Anchored=true
+		TweenService:Create(detail,TweenInfo.new(4.2,Enum.EasingStyle.Quint,Enum.EasingDirection.InOut),{Position=closed+Vector3.new(side*31,0,0)}):Play()
+	end
+
+	task.delay(4.2,function()
+		doorBusy[index]=nil
+		if doorReopenRequested[index] then doorReopenRequested[index]=nil; openDoor(index) end
+	end)
+end
+
+local function closeDoor(index)
+	if not doorOpen[index] or doorBusy[index] then return end
+	doorBusy[index]=true
+	doorOpen[index]=false
+	local model=getDoorModel(index)
+	if model then
+		local anchorPart=model.PrimaryPart or model:FindFirstChildWhichIsA("BasePart",true)
+		if anchorPart then
+			local sound=Instance.new("Sound")
+			sound.Name="StoneDoorClosing"
+			sound.SoundId="rbxasset://sounds/electronicpingshort.wav"
+			sound.Volume=0.7
+			sound.PlaybackSpeed=0.55
+			sound.Parent=anchorPart
+			sound:Play()
+			task.delay(4,function() if sound then sound:Destroy() end end)
+		end
+		for _,leaf in ipairs(getDoorParts("PyramidDoorLeaf",index,model)) do
+			local closed=leaf:GetAttribute("DoorClosedPosition")
+			if typeof(closed)=="Vector3" then
+				leaf.CanCollide=false
+				TweenService:Create(leaf,TweenInfo.new(2.8,Enum.EasingStyle.Quint,Enum.EasingDirection.InOut),{Position=closed}):Play()
+				task.delay(2.8,function() if leaf and leaf.Parent then leaf.CanCollide=true end end)
+			end
+		end
+		for _,detail in ipairs(getDoorParts("PyramidDoorDetail",index,model)) do
+			local closed=detail:GetAttribute("DoorClosedPosition")
+			if typeof(closed)=="Vector3" then
+				TweenService:Create(detail,TweenInfo.new(2.8,Enum.EasingStyle.Quint,Enum.EasingDirection.InOut),{Position=closed}):Play()
+			end
+		end
+		task.delay(2.8,function()
+			doorBusy[index]=nil
+			if doorReopenRequested[index] then doorReopenRequested[index]=nil; openDoor(index) end
+		end)
+	else
+		doorBusy[index]=nil
+	end
+end
+
+local function doorWayOccupied(index)
+	local model=getDoorModel(index)
+	local centerZ
+	if model then
+		for _,leaf in ipairs(getDoorParts("PyramidDoorLeaf",index,model)) do
+			local closed=leaf:GetAttribute("DoorClosedPosition")
+			centerZ=typeof(closed)=="Vector3" and closed.Z or leaf.Position.Z
+			break
+		end
+	end
+	if not centerZ then return false end
+	for _,player in ipairs(Players:GetPlayers()) do
+		if player:GetAttribute("CurrentStage")==1 then
+			local root=player.Character and player.Character:FindFirstChild("HumanoidRootPart")
+			if root and math.abs(root.Position.X)<=38 and math.abs(root.Position.Z-centerZ)<=14 then return true end
+		end
+	end
+	return false
+end
+
+local scheduleDoorClose
+scheduleDoorClose=function(index,delaySeconds)
+	if doorCloseScheduled[index] then return end
+	doorCloseScheduled[index]=true
+	task.delay(delaySeconds,function()
+		doorCloseScheduled[index]=nil
+		if not doorOpen[index] then return end
+		if doorBusy[index] or doorWayOccupied(index) then
+			scheduleDoorClose(index,1.25)
+		else
+			closeDoor(index)
+		end
+	end)
+end
+
+local function moveMechanismPart(part, deltaY)
+	if not part then return end
+	local tween=TweenService:Create(part,TweenInfo.new(0.9,Enum.EasingStyle.Quad,Enum.EasingDirection.Out),{CFrame=part.CFrame+Vector3.new(0,deltaY,0)})
+	tween:Play()
+	return tween
+end
+
+local function setBridgeUnlocked(unlocked)
+	local bridge=getTagged("MechanismBridge")
+	if bridge then
+		bridge.CanCollide=unlocked
+		bridge.Transparency=unlocked and 0 or 0.45
+		bridge.Color=unlocked and Color3.fromRGB(164,126,80) or Color3.fromRGB(126,91,57)
+		local light=bridge:FindFirstChildOfClass("PointLight")
+		if not light and unlocked then
+			light=Instance.new("PointLight"); light.Color=Color3.fromRGB(69,255,45); light.Brightness=1.7; light.Range=18; light.Parent=bridge
+		elseif light and not unlocked then light:Destroy() end
+	end
+end
+
+local function resetMechanism()
+	local block=getTagged("MechanismBlock")
+	local acid=getTagged("AcidSurface")
+	if block and mechanismStartBlock then
+		TweenService:Create(block,TweenInfo.new(0.75),{CFrame=mechanismStartBlock}):Play()
+	end
+	if acid and acidStartCFrame then
+		TweenService:Create(acid,TweenInfo.new(0.75),{CFrame=acidStartCFrame}):Play()
+		acid.Transparency=1
+	end
+	for _,detail in ipairs(CollectionService:GetTagged("MechanismLiftDetail")) do
+		local home=detail:GetAttribute("MechanismHomePosition")
+		if typeof(home)=="Vector3" then TweenService:Create(detail,TweenInfo.new(0.75),{Position=home}):Play() end
+	end
+	local prompt=getTagged("PyramidPuzzlePrompt","PuzzleKind","Mechanism")
+	if prompt and mechanismPromptStartCFrame then
+		TweenService:Create(prompt,TweenInfo.new(0.75),{CFrame=mechanismPromptStartCFrame}):Play()
+	end
+	mechanismLiftCount=0
+	setBridgeUnlocked(false)
+	for _,player in ipairs(Players:GetPlayers()) do
+		if player:GetAttribute("CurrentStage")==2 then
+			player:SetAttribute("MechanismCorrect",0)
+			player:SetAttribute("MechanismWrong",0)
+			player:SetAttribute("MechanismAttempts",0)
+			player:SetAttribute("HasDeathGem",false)
+			remote:FireClient(player,"GemStatus",{})
+		end
+	end
+end
+
+-- NOTE: no longer called after the sarcophagus (Stage 4 is now handled by the Stage4Server script).
+-- Kept here unchanged so nothing else is lost.
+local function beginFinalTimer(player)
+	player:SetAttribute("FinalTimerStarted",true)
+	remote:FireClient(player,"StartTimer",90)
+	task.delay(90,function()
+		if player.Parent and player:GetAttribute("CurrentStage")==4 then
+			player:SetAttribute("Stage3HallReached",false)
+			player:SetAttribute("Stage3Complete",false)
+			player:SetAttribute("Stage3GemsPlaced",false)
+			player:SetAttribute("HasLifeGem",true)
+			player:SetAttribute("HasDeathGem",true)
+			remote:FireClient(player,"GemStatus",{})
+			setStage(player,3)
+			teleportTo(player,CHECKPOINTS[3])
+			player:SetAttribute("CheckpointStage",3)
+			player:SetAttribute("CheckpointPosition",CHECKPOINTS[3])
+			remote:FireClient(player,"TimerStop")
+			remote:FireClient(player,"Notice","พีระมิดถล่มลงมา! กลับไปเริ่มด่านสุดท้ายจากจุดเซฟด่าน 3")
+		end
+	end)
+end
+
+local function collectGem(player, trigger)
+	local id=trigger:GetAttribute("GemId")
+	local stage=player:GetAttribute("CurrentStage") or 0
+	if stage~=(trigger:GetAttribute("RequiredStage") or stage) then return end
+	if gemBusy[player] and gemBusy[player][id] then return end
+	gemBusy[player]=gemBusy[player] or {}
+	gemBusy[player][id]=true
+	local allowed=true
+	if id=="LifeGem" and (player:GetAttribute("DoorProgress") or 1)<6 then allowed=false end
+	if id=="DeathGem" and (player:GetAttribute("MechanismCorrect") or 0)<7 then allowed=false end
+	if id=="BlueRelic" and player:GetAttribute("HasBlueRelic") then allowed=false end
+	if id=="GoldRelic" and player:GetAttribute("HasGoldRelic") then allowed=false end
+	if not allowed then
+		remote:FireClient(player,"Notice",id=="LifeGem" and "ต้องเปิดประตูกลทั้ง 5 บานก่อน" or id=="DeathGem" and "ตอบสมการกลไกให้ถูกอย่างน้อย 7 ข้อก่อน" or "คุณเก็บอัญมณีชิ้นนี้แล้ว")
+		gemBusy[player][id]=nil
+		return
+	end
+	if id=="LifeGem" then player:SetAttribute("HasLifeGem",true)
+	elseif id=="DeathGem" then player:SetAttribute("HasDeathGem",true)
+	elseif id=="BlueRelic" then player:SetAttribute("HasBlueRelic",true)
+	elseif id=="GoldRelic" then player:SetAttribute("HasGoldRelic",true) end
+	local visual=getTagged("PersistentGemVisual","GemId",id)
+	if visual then
+		visual:SetAttribute("Collected",true)
+		visual.Transparency=1
+		visual.CanTouch=false
+		for _,d in ipairs(visual:GetDescendants()) do if d:IsA("PointLight") then d.Enabled=false end end
+	end
+	remote:FireClient(player,"GemStatus",{
+		life=player:GetAttribute("HasLifeGem"),
+		death=player:GetAttribute("HasDeathGem"),
+		blue=player:GetAttribute("HasBlueRelic"),
+		gold=player:GetAttribute("HasGoldRelic"),
+	})
+	remote:FireClient(player,"Notice",id=="LifeGem" and "ได้รับอัญมณีแห่งชีวิตสีเขียวแล้ว" or id=="DeathGem" and "ได้รับอัญมณีแห่งความตายสีแดงแล้ว" or "เก็บอัญมณีโบราณแล้ว")
+	gemBusy[player][id]=nil
+end
+
+-- Find the ProximityPrompt in any structure: the prompt itself, a direct child of the part,
+-- or deeper inside an Attachment / Model
+local function findPromptFor(promptPart)
+	if promptPart:IsA("ProximityPrompt") then return promptPart end
+	local direct=promptPart:FindFirstChildOfClass("ProximityPrompt")
+	if direct then return direct end
+	return promptPart:FindFirstChildWhichIsA("ProximityPrompt",true)
+end
+
+-- Read an attribute from the tagged object first, then walk up from the prompt
+local function readPromptAttribute(promptPart, prompt, name)
+	local value=promptPart:GetAttribute(name)
+	if value~=nil then return value end
+	local current=prompt
+	while current and current~=workspace and current~=game do
+		value=current:GetAttribute(name)
+		if value~=nil then return value end
+		current=current.Parent
+	end
+	return nil
+end
+
+local function connectPromptInstance(promptPart, prompt)
+	if connectedPrompts[prompt] then return end
+	connectedPrompts[prompt]=true
+	prompt.Triggered:Connect(function(player)
+		local kind=readPromptAttribute(promptPart,prompt,"PuzzleKind")
+		if type(kind)=="string" then kind=kind:match("^%s*(.-)%s*$") end
+		local stage=player:GetAttribute("CurrentStage") or 0
+		if kind=="Door" then
+			if stage~=1 then return end
+			local index=tonumber(readPromptAttribute(promptPart,prompt,"DoorIndex"))
+			if not index then
+				warn("[Door] Prompt "..promptPart:GetFullName().." ไม่มี Attribute DoorIndex")
+				return
+			end
+			local progress=player:GetAttribute("DoorProgress") or 1
+			if index>progress then remote:FireClient(player,"Notice","เปิดประตูก่อนหน้าตามลำดับ"); return end
+			if doorOpen[index] then
+				player:SetAttribute("DoorProgress",math.max(progress,index+1))
+				remote:FireClient(player,"Notice","ประตูกลบานนี้เปิดอยู่แล้ว เดินผ่านไปได้")
+				return
+			end
+			local question=doorQuestions[index]
+			if question then newPending(player,"Door",question.q,question.a,index) end
+		elseif kind=="Mechanism" then
+			if stage~=2 then return end
+			if not STAGE2_GATE_OPEN then remote:FireClient(player,"Notice","เปิดประตูห้องกลไกก่อน แล้วจึงเริ่มแก้โจทย์"); return end
+			local attempts=player:GetAttribute("MechanismAttempts") or 0
+			if attempts>=STAGE2_MAX_ATTEMPTS then remote:FireClient(player,"Notice","ใช้คำถามครบ 10 ข้อแล้ว"); return end
+			local correct=player:GetAttribute("MechanismCorrect") or 0
+			if correct>=7 then remote:FireClient(player,"Notice","ครบ 7 ข้อแล้ว เดินข้ามสะพานไปเก็บอัญมณีสีแดง"); return end
+			local pool={}
+			for i,q in ipairs(questions) do if i~=lastMechanismQuestion[player] then table.insert(pool,{index=i,item=q}) end end
+			local picked=pool[Random.new():NextInteger(1,#pool)]
+			lastMechanismQuestion[player]=picked.index
+			newPending(player,"Mechanism",picked.item.q,picked.item.a)
+		elseif kind=="Sarcophagus" then
+			-- Debounce so rapid presses do not open stacked puzzles
+			local now=os.clock()
+			if sarcophagusDebounce[player] and now-sarcophagusDebounce[player]<1.5 then return end
+			sarcophagusDebounce[player]=now
+			if stage~=3 then
+				warn("[Sarcophagus] "..player.Name.." pressed the sarcophagus but CurrentStage = "..tostring(stage).." (must be 3)")
+				remote:FireClient(player,"Notice","ยังเปิดโลงศพไม่ได้ ต้องอยู่ที่ด่าน 3 เท่านั้น")
+				return
+			end
+			if not(player:GetAttribute("HasBlueRelic") and player:GetAttribute("HasGoldRelic")) then
+				warn("[Sarcophagus] "..player.Name.." has not collected both relics HasBlueRelic="..tostring(player:GetAttribute("HasBlueRelic")).." HasGoldRelic="..tostring(player:GetAttribute("HasGoldRelic")))
+				remote:FireClient(player,"Notice","เก็บอัญมณีสีฟ้าและสีทองทั้งสองชิ้นก่อน")
+				return
+			end
+			newPending(player,"Sarcophagus","5(x - 2) = 15",5)
+		elseif kind=="Escape" then
+			if stage~=4 then return end
+			newPending(player,"Escape","5x - 3 = 22",5)
+		elseif kind=="Exit" then
+			if stage~=4.5 then return end
+			setStage(player,5)
+			remote:FireClient(player,"TimerStop")
+			remote:FireClient(player,"Victory","คุณไขปริศนาสมการและช่วยเจ้าหญิงอามาเนตได้สำเร็จ!")
+		end
+	end)
+end
+
+local function connectPrompt(promptPart)
+	local prompt=findPromptFor(promptPart)
+	if prompt then
+		connectPromptInstance(promptPart,prompt)
+		return
+	end
+	-- Prompt not found yet (may be created later): retry for up to 10 seconds
+	task.spawn(function()
+		for _=1,20 do
+			task.wait(0.5)
+			if not promptPart.Parent then return end
+			local found=findPromptFor(promptPart)
+			if found then
+				connectPromptInstance(promptPart,found)
+				return
+			end
+		end
+		warn("[PyramidPuzzlePrompt] No ProximityPrompt found in "..promptPart:GetFullName())
+	end)
+end
+
+local function handleAnswer(player, token, value)
+	local data=pending[player]
+	if not data then
+		warn("[Answer] "..player.Name.." ส่งคำตอบมา แต่ไม่มีโจทย์ที่รออยู่ (อาจหมดเวลา)")
+		return
+	end
+	if data.token~=token then
+		warn("[Answer] token ไม่ตรง: server="..tostring(data.token).." client="..tostring(token).." (ตรวจว่า client ส่ง token ที่ได้รับจาก ShowPuzzle กลับมา)")
+		return
+	end
+	pending[player]=nil
+	local numeric=tonumber(tostring(value):match("[-+]?%d+%.?%d*"))
+	if numeric~=data.answer then
+		if data.kind=="Mechanism" then
+			local attempts=(player:GetAttribute("MechanismAttempts") or 0)+1
+			player:SetAttribute("MechanismAttempts",attempts)
+			local wrong=(player:GetAttribute("MechanismWrong") or 0)+1
+			player:SetAttribute("MechanismWrong",wrong)
+			local acid=getTagged("AcidSurface")
+			if acid then acid.Transparency=0.25; moveMechanismPart(acid,STEP_HEIGHT) end
+			if wrong>=3 then
+				remote:FireClient(player,"Notice","ตอบผิดครบ 3 ครั้ง! ลาวาแตะตัวแล้ว กลับไปเริ่มด่าน 2")
+				local character=player.Character
+				local humanoid=character and character:FindFirstChildOfClass("Humanoid")
+				if humanoid then humanoid.Health=0 end
+				task.delay(0.35,resetMechanism)
+			else
+				remote:FireClient(player,"AnswerResult",{correct=false,text="คำตอบยังไม่ถูก ลาวาสูงขึ้น 1 ขั้น ("..wrong.."/3)"})
+			end
+		else
+			remote:FireClient(player,"AnswerResult",{correct=false,text="คำตอบยังไม่ถูก ลองจัดรูปสมการแล้วตอบอีกครั้ง"})
+		end
+		return
+	end
+
+	if data.kind=="Door" then
+		local index=data.index
+		print("[Door] "..player.Name.." ตอบถูกประตู "..tostring(index))
+		if (player:GetAttribute("DoorProgress") or 1)>index then
+			-- already progressed past this door; still make sure it is open
+			openDoor(index)
+			return
+		end
+		player:SetAttribute("DoorProgress",index+1)
+		openDoor(index)
+		remote:FireClient(player,"DoorOpened",{index=index})
+		if index==5 then remote:FireClient(player,"Notice","เปิดประตูกลครบ 5 บานแล้ว ไปเก็บอัญมณีสีเขียวบนแท่นบูชา") end
+	elseif data.kind=="Mechanism" then
+		local correct=(player:GetAttribute("MechanismCorrect") or 0)+1
+		player:SetAttribute("MechanismCorrect",correct)
+		player:SetAttribute("MechanismAttempts",(player:GetAttribute("MechanismAttempts") or 0)+1)
+		if mechanismLiftCount<MAX_MECHANISM_STEPS then
+			mechanismLiftCount+=1
+			local block=getTagged("MechanismBlock")
+			local acid=getTagged("AcidSurface")
+			local riderRoot
+			local character=player.Character
+			local root=character and character:FindFirstChild("HumanoidRootPart")
+			if block and root then
+				local top=block.Position.Y+block.Size.Y/2
+				local nearX=math.abs(root.Position.X-block.Position.X)<=block.Size.X/2+2
+				local nearZ=math.abs(root.Position.Z-block.Position.Z)<=block.Size.Z/2+2
+				if nearX and nearZ and root.Position.Y>=top-1 and root.Position.Y<=top+8 then riderRoot=root end
+			end
+			if block then moveMechanismPart(block,STEP_HEIGHT) end
+			if acid then acid.Transparency=0.25; moveMechanismPart(acid,STEP_HEIGHT) end
+			for _,detail in ipairs(CollectionService:GetTagged("MechanismLiftDetail")) do moveMechanismPart(detail,STEP_HEIGHT) end
+			local prompt=getTagged("PyramidPuzzlePrompt","PuzzleKind","Mechanism")
+			if prompt then moveMechanismPart(prompt,STEP_HEIGHT) end
+			if riderRoot then
+				local oldAnchored=riderRoot.Anchored; riderRoot.Anchored=true
+				local lift=TweenService:Create(riderRoot,TweenInfo.new(0.9,Enum.EasingStyle.Quad,Enum.EasingDirection.Out),{CFrame=riderRoot.CFrame+Vector3.new(0,STEP_HEIGHT,0)})
+				lift:Play()
+				task.spawn(function() lift.Completed:Wait(); if riderRoot and riderRoot.Parent then riderRoot.Anchored=oldAnchored end end)
+			end
+		end
+		remote:FireClient(player,"AnswerResult",{correct=true,text="ถูกต้อง! ลิฟต์เลื่อนขึ้น 1 ชั้น ("..math.min(correct,7).."/7) | ใช้ไป "..(player:GetAttribute("MechanismAttempts") or 0).."/10 ข้อ"})
+		if correct>=7 then
+			player:SetAttribute("HasStage2Bridge",true)
+			setBridgeUnlocked(true)
+			remote:FireClient(player,"Notice","บล็อกถึงชั้นบนสุดแล้ว สะพานเปิด เดินไปเก็บอัญมณีสีแดง")
+		end
+	elseif data.kind=="Sarcophagus" then
+		-- Re-check on the server so a late answer cannot open it from another stage
+		if (player:GetAttribute("CurrentStage") or 0)~=3 then return end
+		if not(player:GetAttribute("HasBlueRelic") and player:GetAttribute("HasGoldRelic")) then return end
+		setStage(player,4)
+		setCheckpoint(player,4,STAGE4_ARRIVAL)
+		remote:FireClient(player,"AnswerResult",{correct=true,text="โลงศพเปิดออกแล้ว!"})
+		task.delay(0.8,function()
+			if player.Parent and player:GetAttribute("CurrentStage")==4 then
+				teleportTo(player,STAGE4_ARRIVAL)
+				-- The old 90 second collapse timer (beginFinalTimer) is not started here anymore.
+				-- Stage 4 is now run by the Stage4Server script.
+			end
+		end)
+	elseif data.kind=="Escape" then
+		setStage(player,4.5)
+		remote:FireClient(player,"TimerStop")
+		remote:FireClient(player,"AnswerResult",{correct=true,text="สมการถูกต้อง! ประตูทางออกเปิดแล้ว วิ่งไปที่ประตูสีฟ้า"})
+	elseif data.kind=="Exit" then
+		setStage(player,5)
+	end
+end
+
+remote.OnServerEvent:Connect(function(player, action, token, value)
+	if action=="AcceptRules" then
+		player:SetAttribute("RulesAccepted",true)
+		player:SetAttribute("DoorProgress",1)
+		player:SetAttribute("HasLifeGem",false)
+		setCheckpoint(player,1,CHECKPOINTS[1])
+		remote:FireClient(player,"GemStatus",{})
+		task.spawn(flashWarp,player,CHECKPOINTS[1])
+	elseif action=="SubmitAnswer" then
+		handleAnswer(player,token,value)
+	elseif action=="ReturnHub" then
+		pending[player]=nil
+		player:SetAttribute("RulesAccepted",false)
+		player:SetAttribute("DoorProgress",1)
+		player:SetAttribute("HasLifeGem",false)
+		player:SetAttribute("HasDeathGem",false)
+		player:SetAttribute("HasBlueRelic",false)
+		player:SetAttribute("HasGoldRelic",false)
+		player:SetAttribute("MechanismCorrect",0)
+		player:SetAttribute("MechanismWrong",0)
+		setStage(player,0)
+		player:SetAttribute("CheckpointStage",0)
+		player:SetAttribute("CheckpointPosition",HUB_POSITION)
+		remote:FireClient(player,"GemStatus",{})
+		teleportTo(player,HUB_POSITION)
+	elseif action=="TestPing" then
+		remote:FireClient(player,"TestPong",true)
+	end
+end)
+
+for _,part in ipairs(CollectionService:GetTagged("EntrancePortalHitbox")) do
+	part.Touched:Connect(function(hit)
+		local player=getCharacterPlayer(hit)
+		if not player or entranceBusy[player] then return end
+		entranceBusy[player]=true
+		if not player:GetAttribute("RulesAccepted") then
+			remote:FireClient(player,"ShowRules")
+		else
+			local stage=player:GetAttribute("CurrentStage") or 0
+			if stage==0 then
+				player:SetAttribute("DoorProgress",1)
+				setCheckpoint(player,1,CHECKPOINTS[1])
+				task.spawn(flashWarp,player,CHECKPOINTS[1])
+			end
+		end
+		task.delay(2,function() entranceBusy[player]=nil end)
+	end)
+end
+
+for _,part in ipairs(CollectionService:GetTagged("PlayerCheckpoint")) do
+	part.Touched:Connect(function(hit)
+		local player=getCharacterPlayer(hit)
+		if not player then return end
+
+		local stage=part:GetAttribute("Stage")
+		local current=player:GetAttribute("CurrentStage") or 0
+		local checkpointStage=player:GetAttribute("CheckpointStage") or 0
+
+		if stage and current>=stage and stage>checkpointStage then
+			local position=part:GetAttribute("RespawnPosition")
+
+			if typeof(position)=="Vector3" then
+				announceCheckpoint(player,stage,position)
+			end
+		end
+	end)
+end
+
+for _,part in ipairs(CollectionService:GetTagged("DoorPassageSensor")) do
+	part.Touched:Connect(function(hit)
+		local player,character=getCharacterPlayer(hit)
+		if not player or player:GetAttribute("CurrentStage")~=1 then return end
+		local index=tonumber(part:GetAttribute("DoorIndex"))
+		if index and doorOpen[index] then
+			player:SetAttribute("DoorProgress",math.max(player:GetAttribute("DoorProgress") or 1,index+1))
+			scheduleDoorClose(index,2.3)
+		end
+	end)
+end
+
+for _,part in ipairs(CollectionService:GetTagged("DoorPassedSensor")) do
+	part.Touched:Connect(function(hit)
+		local player,character=getCharacterPlayer(hit)
+		if not player or not character or player:GetAttribute("CurrentStage")~=1 then return end
+		local index=tonumber(part:GetAttribute("DoorIndex"))
+		if index and (player:GetAttribute("DoorProgress") or 1)>index then
+			local passed=math.max(player:GetAttribute("PassedDoorCount") or 0,index)
+			if passed>(player:GetAttribute("PassedDoorCount") or 0) then setDoorCollisionLevel(player,character,passed) end
+		end
+	end)
+end
+
+for _,part in ipairs(CollectionService:GetTagged("GemPickupHitbox")) do
+	part.Touched:Connect(function(hit)
+		local player=getCharacterPlayer(hit)
+		if player then collectGem(player,part) end
+	end)
+	local prompt=part:FindFirstChildOfClass("ProximityPrompt")
+	if prompt then prompt.Triggered:Connect(function(player) collectGem(player,part) end) end
+end
+
+for _,part in ipairs(CollectionService:GetTagged("PyramidPuzzlePrompt")) do connectPrompt(part) end
+CollectionService:GetInstanceAddedSignal("PyramidPuzzlePrompt"):Connect(connectPrompt)
+
+for _,trigger in ipairs(CollectionService:GetTagged("Stage2GateTrigger")) do
+	local prompt=trigger:FindFirstChildOfClass("ProximityPrompt")
+	if prompt then
+		prompt.Triggered:Connect(function(player)
+			if player:GetAttribute("CurrentStage")~=2 then return end
+			if player:GetAttribute("CheckpointStage")~=2 then
+				remote:FireClient(player,"Notice","เหยียบแท่นจุดเซฟสีเหลืองด้านหน้าก่อนเปิดประตู")
+				return
+			end
+			if not STAGE2_GATE_OPEN then
+				STAGE2_GATE_OPEN=true
+				for _,leaf in ipairs(CollectionService:GetTagged("Stage2GateLeaf")) do
+					local home=leaf:GetAttribute("GateClosedPosition")
+					if typeof(home)~="Vector3" then home=leaf.Position; leaf:SetAttribute("GateClosedPosition",home) end
+					local side=leaf:GetAttribute("GateSide") or 1
+					TweenService:Create(leaf,TweenInfo.new(2.6,Enum.EasingStyle.Quint,Enum.EasingDirection.InOut),{Position=home+Vector3.new(0,0,side*12)}):Play()
+					task.delay(2.6,function() if leaf and leaf.Parent then leaf.CanCollide=false end end)
+				end
+			end
+			if not player:GetAttribute("Stage2IntroSeen") then
+				player:SetAttribute("Stage2IntroSeen",true)
+				remote:FireClient(player,"Stage2Cutscene")
+				remote:FireClient(player,"Notice","ต้องแก้โจทย์สมการให้ถูก เพื่อให้ลิฟต์ค่อย ๆ ยกตัวหนีลาวาจากพื้นห้อง")
+			else
+				remote:FireClient(player,"Notice","ประตูห้องกลไกเปิดแล้ว ขึ้นลิฟต์และกดโต้ตอบเพื่อแก้โจทย์")
+			end
+		end)
+	end
+end
+
+for _,part in ipairs(CollectionService:GetTagged("StageWarp")) do
+	part.Touched:Connect(function(hit)
+		local player=getCharacterPlayer(hit)
+		if not player or warpBusy[player] then return end
+		local destination=part:GetAttribute("DestinationStage")
+		local required=part:GetAttribute("RequiresItem")
+		if required and not player:GetAttribute("Has"..required) then
+			remote:FireClient(player,"Notice",required=="LifeGem" and "ต้องเก็บอัญมณีสีเขียวก่อน" or "ต้องเก็บอัญมณีสีแดงก่อน")
+			return
+		end
+		warpBusy[player]=true
+		if destination==2 then
+			setStage(player,2)
+			player:SetAttribute("CheckpointStage",1)
+			player:SetAttribute("CheckpointPosition",STAGE2_ARRIVAL)
+			player:SetAttribute("MechanismCorrect",0); player:SetAttribute("MechanismWrong",0); player:SetAttribute("MechanismAttempts",0)
+			player:SetAttribute("HasDeathGem",false)
+			STAGE2_GATE_OPEN=false
+			for _,leaf in ipairs(CollectionService:GetTagged("Stage2GateLeaf")) do
+				leaf.CanCollide=true
+				local home=leaf:GetAttribute("GateClosedPosition")
+				if typeof(home)=="Vector3" then leaf.Position=home end
+			end
+			mechanismLiftCount=0
+			local block=getTagged("MechanismBlock")
+			local acid=getTagged("AcidSurface")
+			if block then mechanismStartBlock=block.CFrame end
+			if acid then acidStartCFrame=acid.CFrame end
+			resetMechanism()
+			task.spawn(flashWarp,player,STAGE2_ARRIVAL)
+		elseif destination==3 then
+			setCheckpoint(player,3,CHECKPOINTS[3])
+			task.spawn(flashWarp,player,CHECKPOINTS[3])
+		end
+		task.delay(2,function() warpBusy[player]=nil end)
+	end)
+end
+
+for _,fallDetector in ipairs(CollectionService:GetTagged("WorldFallDetector")) do
+	fallDetector.Touched:Connect(function(hit)
+		local player=getCharacterPlayer(hit)
+		if not player or fallBusy[player] then return end
+		fallBusy[player]=true
+		local position=player:GetAttribute("CheckpointPosition") or HUB_POSITION
+		teleportTo(player,position)
+		remote:FireClient(player,"Notice","ตกออกนอกแมพแล้ว กลับไปยังจุดเซฟล่าสุด")
+		task.delay(2,function() fallBusy[player]=nil end)
+	end)
+end
+
+local acid=getTagged("AcidSurface")
+local block=getTagged("MechanismBlock")
+local mechanismPrompt=getTagged("PyramidPuzzlePrompt","PuzzleKind","Mechanism")
+if mechanismPrompt then mechanismPromptStartCFrame=mechanismPrompt.CFrame end
+if block then mechanismStartBlock=block.CFrame end
+if acid then
+	acidStartCFrame=acid.CFrame
+	acid.Touched:Connect(function(hit)
+		local player,character=getCharacterPlayer(hit)
+		if not player or player:GetAttribute("CurrentStage")~=2 or acidBusy[player] then return end
+		acidBusy[player]=true
+		local humanoid=character and character:FindFirstChildOfClass("Humanoid")
+		if humanoid then humanoid.Health=0 end
+		remote:FireClient(player,"Notice","แตะพื้นลาวา! เกิดใหม่ที่จุดเซฟด่าน 2")
+		task.delay(2,function() acidBusy[player]=nil end)
+	end)
+end
+
+RunService.Heartbeat:Connect(function()
+	for _,gem in ipairs(CollectionService:GetTagged("PersistentGemVisual")) do
+		if gem.Parent and not gem:GetAttribute("Collected") and gem.Position.Y < -45 then
+			local home=gem:GetAttribute("HomePosition")
+			if typeof(home)=="Vector3" then gem.Anchored=true; gem.Position=home end
+		end
+	end
+end)
+
+setBridgeUnlocked(false)
